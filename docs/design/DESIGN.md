@@ -24,7 +24,7 @@
 把本平台塞进「容器是信任边界」的宿主，会把容器生命周期、镜像、卷一并引进来，
 换回一个本平台不需要的隔离。**不搬。**
 
-**委托给模型网关（LiteLLM）**：模型路由、模型白名单、额度、限流、花费统计、上下文窗口元数据。
+**委托给模型网关**：模型路由、模型白名单、额度、限流、花费统计、上下文窗口元数据（具体产品见 `README.md` 角色对照）。
 **本平台不实现第二套**。平台侧只保存：
 
 - `agents.model`（网关里的模型名）
@@ -47,7 +47,7 @@
 - **控制面**（平台）：账号、场景（agent）定义、凭证、session/run 元数据、审计。
 - **数据面**（平台）：场景面 API、SSE、run 执行、事件账本、transcript 持久化。
 - **治理面**（平台）：服务端工具面裁剪、字节配额、审计、凭证撤销传播。
-- **模型面**（委托）：LiteLLM 负责模型、额度、限流、花费。
+- **模型面**（委托）：模型网关负责模型、额度、限流、花费。
 - **执行面**（调用方）：调用方后端执行自己的工具；平台不接触它的内网、文件、凭据。
 
 引擎是库：`runToolLoop` 一个函数，宿主注入 `executeTool`、`store`、`provider`、`modelConfig`。
@@ -77,6 +77,10 @@
 
 **resume 用原 run 的 tools 快照**，不取当前值，否则重放不一致。
 
+**`store` 的必需面**：引擎只强制 `appendRound` + `load`；本平台承诺崩溃中途恢复，所以必须额外
+实现引擎的可选 run-state 能力 `saveRunState` / `loadRunState` / `markRunState`。
+缺这三个，恢复只能回到 transcript、回不到崩溃点——「不丢数据」就不成立。
+
 ## 5. 工具回路
 
 一次工具往返（完整时序见 `DATAFLOW.md` 图 2）：
@@ -97,10 +101,12 @@
 - **等待上限必须平台给**（引擎不管）：默认 30s，工具 schema 可声明 `timeoutMs` 覆盖，
   平台取 `min(声明值, 硬上限)`。**不让模型在调用时填超时。** 到点 → `tool_call` 记 `expired`
   → run 进 `paused`，推 `tool.call.expired`。
-- **崩溃恢复用引擎的重放策略**：平台设 `replayPolicy: "per-tool-declaration"`；工具默认
-  `replay: "unsafe"`（恢复时不重跑，模型收到 `executionStatus: "interrupted"`），
-  调用方要重放安全的读类工具时显式声明 `replay: "safe"`。
-  **默认值 `always-replay` 会重跑工具**，不设这条等于一次进程崩溃就重复副作用。
+- **崩溃恢复用引擎的重放策略**：工具定义上写 `replay: "safe" | "unsafe"`，**省略即 `unsafe`**；
+  引擎的 `replayPolicy` 默认就是 `per-tool-declaration`，显式写一遍是为了不被将来的默认值变化带走。
+  配置位置是 `config.run.replayPolicy`——**顶层拼法会被引擎的名称门禁拒绝**。
+  `unsafe` 的工具在 resume 时**不重跑**：模型收到的是 `is_error: true` 的 `tool_result` 正文
+  （“was interrupted before it could run / 不要盲目重发”），**不是**某个结构化字段；
+  `erix.executionStatus: "interrupted"` 是引擎内部事实（`onWire: false`），模型看不到。
 
 ## 6. 并发与生命周期
 
@@ -159,7 +165,8 @@ token 估算、大字符串拼接。判据是「单次事件循环 tick 的同�
 - **隐式打断**：`node --test test/implicit-abort.test.js` —— 工具等待期间发新消息，
   旧 run 进 `aborted`、`tool_calls` 记 `aborted_after_dispatch`、迟到 POST 得 409。
 - **重放策略**：`node --test test/replay-policy.test.js` —— 未声明 `replay` 的工具在
-  resume 时**不被重跑**，模型收到 `execution_status: "interrupted"`。
+  resume 时**不被重跑**（断言引擎没有再次调用 `executeTool`），模型收到的是
+  `is_error: true` 的 `tool_result` 正文。**不要断言 `executionStatus` 字段**：它 `onWire: false`，模型看不到。
 
 **押后项（各挂事实判据，触发前不实现）**：
 

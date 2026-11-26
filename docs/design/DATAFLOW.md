@@ -28,7 +28,7 @@ flowchart TB
   end
 
   subgraph GW["模型网关（已存在）"]
-    LLM["LiteLLM<br/>模型 · 额度 · 限流 · 花费"]
+    LLM["模型网关<br/>模型 · 额度 · 限流 · 花费"]
   end
 
   BR -->|提问| BE
@@ -96,7 +96,7 @@ sequenceDiagram
 | 引擎 `runToolLoop`、`executeTool` 端口、`store` 端口 | 已存在（库） | 引擎的宿主契约 |
 | 引擎的 silence 超时只作用于 provider 流、**不**作用于工具执行 | 已存在（契约） | 引擎契约「Tool execution is not silence」 |
 | `replayPolicy` / `replay: safe\|unsafe` | 已存在（契约） | 引擎契约「Tool replay policy」 |
-| 模型网关（模型 / 额度 / 限流 / 花费） | 已存在 | LiteLLM |
+| 模型网关（模型 / 额度 / 限流 / 花费） | 已存在 | 具体产品见 `README.md` 角色对照 |
 | 管理面、场景面 API、SSE 出口、worker、reaper | **未实现** | 本文与 `CONTRACT.md` |
 | `tool_calls` 账本、幂等记录、审计 | **未实现** | `CONTRACT.md` §5 |
 | 工具等待超时（30s 默认 + 工具声明 + 平台硬上限） | **未实现** | `CONTRACT.md` §3 |

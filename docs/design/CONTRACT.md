@@ -5,13 +5,17 @@
 
 ## 1. 对外 API
 
-两套凭证，互不替代：
+三档凭证，各有作用域，互不替代：
 
-- **管理面**：平台登录会话（cookie + CSRF 防护）。用户在这里建场景、看历史。
-- **场景面**：agent 凭证（`Authorization: Bearer <credential>`）。调用方用它在**一个场景内**工作。
+- **管理面**：平台登录会话（cookie + CSRF 防护）。建场景、轮换凭证、看历史。
+- **场景凭证**（长期，`Authorization: Bearer <credential>`）：绑定**一个 agent**。
+  只用于「动作类」请求——建 session、追加消息、abort、resume。服务端校验凭证 ↔ `agent_id` 一致。
+- **会话票据**（短期，建 session 时返回）：绑定**一个 session**，分钟级有效。
+  只用于「流与回传」——`GET /events`、`POST /tool-response/{tool_call_id}`。
+  `EventSource` 不能带自定义 header，所以票据允许放 query（`?token=`）。
 
-凭证绑定 agent：场景面的每个请求路径都带 `agent_id`，服务端校验「凭证 ↔ agent_id」一致，
-不做跨场景推导。
+为什么分两档：场景凭证泄漏 = 该场景下所有 session 都能被读写；会话票据泄漏只影响一个 session，
+且几分钟后失效。**工具结果回传是写入语义，所以用短票据，不用长期凭证。**
 
 ### 管理面
 
@@ -24,15 +28,16 @@
 
 ### 场景面
 
-| 方法 | 路径 | 用途 |
-|---|---|---|
-| POST | `/v1/a/{agent_id}/sessions` | 建 session 并跑第一个 run |
-| GET | `/v1/a/{agent_id}/sessions/{sid}` | 读 session、当前 run 与终局摘要 |
-| GET | `/v1/a/{agent_id}/sessions/{sid}/events` | **SSE**，支持游标续读 |
-| POST | `/v1/a/{agent_id}/sessions/{sid}/messages` | 追加一条用户消息并起新 run |
-| POST | `/v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}` | 交回工具执行结果 |
-| POST | `/v1/a/{agent_id}/sessions/{sid}/abort` | 中止当前 run |
-| POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复 `paused` 的 run |
+| 凭证 | 方法 | 路径 | 用途 |
+|---|---|---|---|
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions` | 建 session 并跑第一个 run；响应含会话票据 |
+| 场景凭证 | GET | `/v1/a/{agent_id}/sessions/{sid}` | 读 session、当前 run 与终局摘要 |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/messages` | 追加一条用户消息并起新 run |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/abort` | 中止当前 run |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复 `paused` 的 run |
+| 会话票据 | GET | `/v1/a/{agent_id}/sessions/{sid}/events` | **SSE**，支持游标续读 |
+| 会话票据 | POST | `/v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}` | 交回工具执行结果 |
+| 无 | GET | `/healthz` | 存活探针（不鉴权，只回进程状态） |
 
 **消费者面一律 HTTP + SSE，不开 WebSocket。** 上行动作都是普通 POST；下行是一条响应体不结束的
 GET，靠 chunked 传输逐帧下发。依据：消费方可能是握不住长 socket 的 serverless，
@@ -45,7 +50,8 @@ GET，靠 chunked 传输逐帧下发。依据：消费方可能是握不住长 s
 ```json
 POST /v1/a/{agent_id}/sessions
 { "text": "首条消息", "tools": [ /* 本 run 可用的工具定义 */ ] }
-→ 202 { "session_id", "run_id", "state", "event_cursor" }
+→ 202 { "session_id", "run_id", "state", "event_cursor",
+         "session_token", "token_expires_at" }
 ```
 
 追加消息：
@@ -59,6 +65,8 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 - `tools` **每次必传**。它不是"增量对话"的一部分，是这个 run 的能力声明；不传就没法确定工具面。
 - `tools` 在 session 创建时的那一份**只属于第一个 run**，不写进 session。
 - `message_id` 由调用方给，稳定绑定幂等键；缺省时平台生成并回传。
+- **`message_id` 与 `Idempotency-Key` 同时出现且不相等时，一律 `400 invalid_request`**——
+  不接受两个身份同时声明。只给 header 时，平台生成 `message_id` 并在响应里回传。
 
 ### 幂等
 
@@ -183,30 +191,75 @@ POST /v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}
 | 当前状态 | 行为 |
 |---|---|
 | `completed` | 返回原结果，**不重复触发**引擎 |
-| `pending` / `issued` | 接受、标记完成、触发后续 |
+| `pending` | 接受、标记 `completed`、触发后续 |
 | 不存在 | `404` |
-| run 已终局 | `409 run_terminal` |
-| 同 `tool_call_id` 并发两个不同 payload | 先到者胜，后到者 `409 conflict` |
+| `expired` / `aborted_after_dispatch` / run 已终局 | `409 run_terminal` |
+| 同 `tool_call_id` 并发两个不同 payload | 条件更新决胜负（见下），后到者 `409 conflict` |
+
+**`tool_call_id` 的定义**：它就是 `tool_calls.id`（平台生成的 `tcl_…`），不是引擎的 tool_use id。
+引擎那个 id 单独存 `engine_tool_id` 列，唯一键是 `(run_id, engine_tool_id)`。
+SSE 的 `tool.call` 发的是 `tool_call_id`；调用方只看到这一个，不需要知道引擎 id。
+
+**没有 `issued` 状态**：没有租约就没有「已派发但未结算」这一态，`pending` 就是等结果。
 
 **不需要 lease / fencing token / epoch。** 只有一个等待者，幂等键足以定性。
 
 ### 工具等待上限
 
-平台侧 `executeTool` 用 `Promise.race([等待结果, 超时])`。引擎不对工具执行施加任何超时
-（它的 silence 超时只作用于 provider 流），所以这个上限**必须平台给**：
+引擎对工具执行**不施加任何超时**（它的 silence 超时只作用于 provider 流），所以上限必须平台给。
+但**不能用「让 `executeTool` 抛超时错误」来实现**：引擎把非 abort 的抛错归一成 `is_error: true`
+的工具结果，然后**继续下一轮**——那是一次工具失败，不是暂停，数据库里的 `paused` 会和引擎分叉。
 
-- 默认 `30s`。
-- 工具定义可声明 `timeoutMs` 覆盖；平台取 `min(声明值, 平台硬上限)`。
+正确做法，顺序不能换：
+
+1. `tool_calls` 记 `expired`。
+2. 平台写 `runs.state = paused`（数据库是真相）。
+3. 用**专用原因**中止引擎的 abort signal；引擎的 termination 由平台归到 `paused`，
+   不记 `failed` / `aborted`。推 `tool.call.expired`。
+
+- 默认 `30s`；工具定义可声明 `timeoutMs` 覆盖；平台取 `min(声明值, 平台硬上限)`。
 - **不接受模型在调用参数里指定超时。**
-- 到点 → `tool_calls` 记 `expired`，run 进 `paused`，推 `tool.call.expired`。
+
+### 三个写入者的线性化点
+
+`tool-response`、超时、abort 可能同时到。唯一规则：
+
+> **用 `UPDATE tool_calls SET state = ? WHERE id = ? AND state = 'pending'` 的条件更新决胜负。**
+
+影响行数为 1 者胜；为 0 者读当前状态返回（`completed` → 原结果；`expired` /
+`aborted_after_dispatch` → `409 run_terminal`）。状态迁移是单向的
+（`pending → completed | expired | aborted_after_dispatch`，无回边），所以不存在
+「先到但被覆盖」的窗口。
 
 ### 崩溃恢复的重放策略
 
-平台设 `replayPolicy: "per-tool-declaration"`。工具定义默认 `replay: "unsafe"`：
-resume 时**不重跑**，模型收到 `execution_status: "interrupted"` 与可用输出。
-调用方要重放安全的读类工具时显式声明 `replay: "safe"`。
+工具定义上写 `replay: "safe" | "unsafe"`，**省略即 `unsafe`**。
+引擎的 `replayPolicy` 默认就是 `per-tool-declaration`（源码事实）；平台显式写一遍，
+是不让将来的默认值变化带走行为。配置位置是 `config.run.replayPolicy`——
+**顶层拼法会被引擎的名称门禁拒绝**。
 
-**引擎默认值是 `always-replay`，即默认重跑工具。** 不设这条，一次进程崩溃就重复副作用。
+`unsafe` 的工具在 resume 时**不重跑**：模型收到的是 `is_error: true` 的 `tool_result` 正文
+（“was interrupted before it could run / 不要盲目重发”），**不是**某个结构化字段。
+`erix.executionStatus: "interrupted"` 是引擎内部事实，`onWire: false`，模型看不到它。
+所以验收要看「引擎是否重新调用了 executeTool」与「模型收到的正文」，不要断言某个字段名。
+
+### 新 run 起跑前的必做一步
+
+起新 run 前，平台必须调引擎的 `appendUserTurn(store, { key, text, messageId })`：
+它幂等预写用户轮，并尝试结清尾部悬空的 `tool_use`。返回值的 `unsettledToolUses` 只有
+`settled` / `refused` 两种，`refused` 带 `reason`（宿主缺 `loadRawRows` 时为 `ledger_probe_absent`）。
+
+**`refused` 不得被忽略**：此时不得把这份历史送进新的 provider 请求，run 直接进 `failed`
+并写明原因。它只针对「尾部存在未结清 `tool_use`」这一形状，不是无条件的兜底。
+
+### 活动 SSE 的转移
+
+「只有一条活动连接收 `tool.call`」靠 `(session_id, connection_epoch)` 实现：平台每次发放活动
+资格时把 epoch 加一。旧连接收到 `stream.superseded` 后降为**只读观察者**（不再收新 `tool.call`，
+仍可收已发生事件），并在 30s 内关闭。
+
+重连时按 `Last-Event-ID` 补发；若补发区间里有未结算的 `tool.call`，**只发给新的活动连接**。
+网络分区下两条连接都看起来活着时，以 epoch 大的为准——这是唯一的判定依据，不看「谁先连上」。
 
 ### 错误分类
 
@@ -259,17 +312,27 @@ ID 生成与单调性按全局 ID 约定（参考实现与单测判据见该约�
 | `users` | id、email、status、created_at、updated_at |
 | `agents` | id、owner_id、name、model、system_prompt、endpoint_slug、credential_hash、ip_allowlist_json、budget_usd、budget_period、gateway_key_ref、status、created_at、updated_at |
 | `sessions` | id、agent_id、owner_id、agent_snapshot_json、state、current_run_id、created_at、updated_at |
-| `runs` | id、session_id、seq、state、tools_snapshot_json、token_count、worker_id、heartbeat_at、started_at、ended_at、created_at |
+| `runs` | id、session_id、seq、state、tools_snapshot_json、engine_state_json、token_count、worker_id、heartbeat_at、started_at、ended_at、created_at |
 | `session_messages` | id、session_id、run_id、seq、role、body_ref、created_at |
 | `transcript_entries` | id、session_id、run_id、seq、payload_json、created_at |
 | `session_events` | id、session_id、run_id、seq、event、payload_json、created_at |
-| `tool_calls` | id、run_id、session_id、engine_tool_id、name、input_ref、state、result_ref、result_bytes、error_code、issued_at、settled_at、created_at |
+| `tool_calls` | id、run_id、session_id、engine_tool_id、name、input_ref、state、result_ref、result_bytes、error_code、created_at、settled_at |
 | `idempotency_records` | id、owner_id、method、route、key、payload_hash、status_code、response_json、created_at、expires_at |
-| `audit_records` | id、actor_id、owner_id、agent_id、session_id、run_id、tool_call_id、action、request_id、ip、bytes、duration_ms、outcome、error_code、created_at |
+| `audit_records` | id、actor_id、owner_id、agent_id、session_id、run_id、tool_call_id、action、request_id、ip、bytes、truncated、duration_ms、outcome、error_code、created_at |
 
 状态取值：`users` = active/disabled；`agents` = active/disabled；
-`sessions` 与 `runs` 用 §2 的七态；`tool_calls` = pending/issued/completed/expired/failed/
+`sessions` 与 `runs` 用 §2 的七态；`tool_calls` = pending/completed/expired/failed/
 aborted_after_dispatch；`idempotency_records` = in_progress/completed/failed。
+
+### `store` 实现要求
+
+引擎只强制两个方法：`appendRound`、`load`。但**本平台承诺崩溃中途恢复**，所以必须额外实现
+引擎的可选 run-state 能力：`saveRunState`、`loadRunState`、`markRunState`。缺这三个，引擎只能
+恢复 transcript、回不到崩溃点——「reaper + resume 不丢数据」就不成立。
+
+映射：`runs.engine_state_json` 承载 `saveRunState` 的结构化快照（有序列化上限，超限要截断并标
+`truncated`），`runs.state` 承载 `markRunState` 的终态，`loadRunState` 从这两列重建。
+开启 `partialPersistence` 时另需 `appendRecoveryRow` / `listRecoveryRows`。
 
 ### 唯一约束与索引（**每个被索引的列都必须出现在上表字段里**）
 
@@ -327,7 +390,8 @@ aborted_after_dispatch；`idempotency_records` = in_progress/completed/failed。
 
 ### 已知边界
 
-- 场景凭证只对单个 session 有效力，泄漏的后果是「读该 session 事件 + 提交工具结果」，
-  不跨 session、不跨场景；`rotate-credential` 立即止血。
+- **两档凭证的泄漏后果不同**：场景凭证泄漏 = 该 agent 下**所有** session 可读写，需
+  `rotate-credential` 立即止血；会话票据泄漏只影响**一个** session，且几分钟后自动失效。
+  这也是为什么工具结果回传用短票据。
 - 平台不执行调用方代码，因此不存在平台侧代码注入面；风险集中在工具参数与返回内容的
   大小、形状与传输失败分类上。
