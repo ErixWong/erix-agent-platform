@@ -288,6 +288,10 @@ aborted_after_dispatch；`idempotency_records` = in_progress/completed/failed。
 
 所有表的主键与外键都是 `VARCHAR(32)`。`seq` 是会话内序号，不作主键。
 
+**与模型网关的库关系**：同实例、**不同 database、不同角色**。本节的 10 张表全部属于平台库；
+网关的 key、花费、团队表不属于本平台，**不得**在平台迁移里引用、外连或 JOIN。
+需要额度/花费时读网关的管理 API，不读它的表。详见 `DESIGN.md` §7。
+
 ### ID 前缀登记
 
 | 实体 | 前缀 | 实体 | 前缀 |
