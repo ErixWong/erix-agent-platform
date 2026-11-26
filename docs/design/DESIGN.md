@@ -1,295 +1,162 @@
-## 取证边界
+# 设计：agent-platform
 
-规则与线索只读；两份输入未改。
-所有大文件均先定位，再按每段不超过 10 行定点读取。
-
-- `AGENT-RULES.md:71-77`
-  定位：§3.4 主键、ID 生成、时间字段约定。
-- `evidence-pass1.md`
-  定位：复验上一轮 14 条路径。
-- `erix-llm-kit/README_cn.md:7-14`
-  定位：headless、宿主责任、安全边界。
-- `erix-llm-kit/README_cn.md:424-433`
-  定位：runToolLoop 入口与生命周期。
-- `erix-llm-kit/README_cn.md:442`
-  定位：resume、待执行工具、工具幂等。
-- `erix-llm-kit/README_cn.md:546-560`
-  定位：observer 与事件通道。
-- `erix-llm-kit/src/loop/orchestrator.js:571-580`
-  定位：executeTool、partialPersistence、resume 类型。
-- `erix-llm-kit/src/loop/orchestrator.js:958-960`
-  定位：partialPersistence 必须搭配 stream。
-- `erix-llm-kit/docs/host-consumer-contract.md:47-58`
-  定位：partialPersistence 的位置与恢复语义。
-- `erix-llm-kit/docs/host-consumer-contract.md:1029-1035`
-  定位：partialPersistence 持久化部分文本。
-- `erix-llm-kit/src/store/append-user-turn.js:191-214`
-  定位：预写、dedupKey 与结清悬空 tool_use。
-- `erix-llm-kit/src/store/append-user-turn.js:262-270`
-  定位：appendUserTurn 的函数签名与校验。
-- `erix-llm-kit/docs/mcp-design.md:5-11`
-  定位：CLI MCP 客户端、单代理工具、零依赖。
-- `erix-llm-kit/docs/mcp-design.md:44`
-  定位：HTTP header 的 `!cat <path>`。
-- `erix-llm-kit/docs/mcp-design.md:50-61`
-  定位：超时、连接、截断和错误呈现。
-- `erix-llm-kit/package.json:1-7`
-  定位：npm 包名及 Node 引擎要求。
-- `erix-llm-kit/bin/mcp.js:9-12`
-  定位：MCP 版本、120s、300s、4096 常量。
-- `erix-llm-kit/src/loop/note-prompt-hint.js:109-114`
-  定位：MCP 工具参数语义仅在注释提及。
-- `erix-llm-kit/src/loop/tool-result-ttl.js:279-287`
-  定位：MCP 的 path、limit、offset 语义仅在注释提及。
-- `erix-llm-kit/src/loop/run-snapshot-executor.js:20-26`
-  定位：MCP 名称仅在注释中列举。
-- `fde-workshop/README.md:1-10`
-  定位：唯一运行时、PG、HTTP、claim 与租约。
-- `fde-workshop/README.md:14-21`
-  定位：席位/治理边界及业务代码状态。
-- `fde-workshop/apps/mcp-dispatch/package.json:1-10`
-  定位：既有 dispatch MCP 的职责和复用边界。
-- `fde-workshop/apps/mcp-dispatch/src/jsonrpc.js:8-11`
-  定位：stdout 是协议通道。
-- `fde-workshop/apps/mcp-dispatch/src/httpClient.js:10-17`
-  定位：传输失败不得伪装成空结果。
-- `touwaka/lib/tool-manager.js:1216-1241`
-  定位：MCP 调用传 userId 与 accessToken。
-- `touwaka/server/controllers/stream.controller.js:56-63`
-  定位：残留清扫按保守 TTL 处理。
-- `ai-strategy-board/docs/iis-deploy.md:1-10`
-  定位：IIS in-process，宿主没有 Node。
-- `ai-strategy-board/dotnet/src/Asb.Api/WriteEndpoints.cs:208-216`
-  定位：employees 读接口执行 EnsureAdmin。
-
-上一轮 14 条线索全部现验，删掉 0 条。另按要求复验：
-`bin/mcp.js:10-12` 与 `package.json` 同属已读路径。
-
-执行 `grep -rin mcp /home/eric/projects/erix-llm-kit/src`，
-仅有六处命中，分布在三个文件且均为注释：
-`note-prompt-hint.js:111`、
-`tool-result-ttl.js:282-283,292,297`、
-`run-snapshot-executor.js:24`。
-本次核验未发现 `src/` 中的 MCP 实现；命令没有输出实现代码。
-
-`/home/eric/projects/AGENTS.md` 沿用上一轮记录为
-`BLOCKED`；本轮依照可达面要求未访问它。规则判据取自
-工作目录内的只读抄件，不以越界访问补证。
+> 定位的权威表述在仓库根 `README.md`，本文不复述，只写边界与机制。
 
 ## 1. 目标与非目标
 
-> 定位的权威表述在仓库根 `README.md`，本节只写目标与边界，
-> 不复述定位（复述就会漂移）。
+**目标**：业务系统以「一次建场景 + 一条 SSE + 若干 POST」接入，获得一个可多轮对话、
+可调用自己工具的 chatbot。接入成本是本产品的 KPI，但**不用行数当判据**（见 §8）。
 
-产品定义：用户登录后配置 agent、工具与预算，
-由托管平台运行 agent，并安全调用用户环境中的工具；
-外部系统可启动 session、续发消息并读取事件与终局。
+**非目标**：见 `README.md`「明确不做」。特别地，平台**不执行**任何用户代码、shell 或文件操作，
+也不提供审批原语。
 
-工具只在用户控制的连接器内执行；模型和会话编排
-由平台承担。平台不向公网开放用户环境端口。
+## 2. 落点与委托边界
 
-不做：通用工作流/数字员工席位平台；云端代执行
-用户的 shell 或文件工具；MCP 取代内部执行器；
-承诺外部副作用 exactly-once；未获业务判据前
-建设多租户、市场或多区域调度。
+**落点：本仓 `agent-platform`。** 理由不是"新开仓更干净"，而是下面四条与既有宿主平台不同：
 
-erix 明确是 headless 单任务引擎，宿主负责队列、
-多角色编排、重试调度、reaper 与安全策略。
-这条责任边界来自 README_CN 的定位与安全声明
-（`erix-llm-kit/README_cn.md:7-14`）。
+| 维度 | 既有宿主平台 | 本平台 |
+|---|---|---|
+| 信任模型 | 容器里跑任意代码，容器是信任边界 | 平台内不跑任意代码，只需租户隔离 |
+| 消费者 | 人 + 浏览器 | 系统 + API |
+| 生命周期 | 长命工位（人上班就在） | 短命 run（几十秒），session 长命但只占数据库行 |
+| 计费口径 | 每人花多少 | 每场景 / 每调用方花多少 |
 
-## 2. 仓库落点：已裁决 = 本仓 `agent-platform`
+把本平台塞进「容器是信任边界」的宿主，会把容器生命周期、镜像、卷一并引进来，
+换回一个本平台不需要的隔离。**不搬。**
 
-定位（用户裁决，唯一权威表述在仓库根 `README.md`）：
-**让业务能以 HTTP 方式方便地集成 chatbot。**
-因此平台的本体是 Agent API（HTTP + SSE）；连接器与 MCP
-边界都为这个定位服务，可按 `§12` 的判据后置。
+**委托给模型网关（LiteLLM）**：模型路由、模型白名单、额度、限流、花费统计、上下文窗口元数据。
+**本平台不实现第二套**。平台侧只保存：
 
-已接受的代价（新开仓必须自己长出来的东西）：独立的身份与
-API key、数据库与迁移台账、调度与租约、部署与值守、备份与
-告警；不借用 `fde-workshop` 的用户或配额模型。
+- `agents.model`（网关里的模型名）
+- 额度与周期两个字段的**真相**，重铸网关 key 时从库恢复
+- 每个 agent 一把网关 virtual key 的引用
 
-接受条件（可复核，不是口号）：`§12` 的第 1~5 片门禁全部落在
-本仓并通过，且第 6 片在首消费者仓通过。任一门禁没落地，
-本仓不得声称「平台已可用」。
+原则照抄成熟做法：**库是真相，网关 key 是可抛弃的载体。**
 
-未选候选的理由留档（供日后重议，不是待办）：
+**两把 key 不许混**：
 
-- `fde-workshop`：README 自称「唯一运行时」，且已有一套
-  claim + 租约调度；并入要先改它的边界，而不是另建第二套
-  run 调度（`fde-workshop/README.md:1-10,21`）。它业务代码
-  0 行，并入等于让本需求当它的第一个业务切片。
-- `touwaka`：需在已跑着的 9,293 行核心之外再开一套身份与
-  账本；其清扫 TTL 不能替代持久化工具账本
-  （`touwaka/lib/tool-manager.js:1236`；
-  `touwaka/server/controllers/stream.controller.js:56-58`）。
-- `erix-llm-kit`：引擎包；塞进用户、API、DB、队列会让库
-  越出 headless 边界（`erix-llm-kit/README_cn.md:7-14`）。
-- 嵌入 `ai-strategy-board`：把平台焊死在第一消费者上，且
-  不自然支持经 MCP 接入的外部 agent。
+| 谁 → 谁 | 凭证 | 决定什么 |
+|---|---|---|
+| 调用方 → 平台 | `agents.credential_hash` | 谁能进来用这个场景 |
+| 平台 → 模型网关 | 每 agent 一把 virtual key | 花谁的钱、能用哪些模型 |
+
+混成一把的后果：调用方凭证泄漏 = 有人能花你的预算。
 
 ## 3. 分层与职责
 
-- 控制面：账号、API key、agent 版本、工具授权、
-  预算、session/run 元数据。归平台。
-- 数据面：专用 Agent API、SSE、队列消费者、
-  erix 调用、事件与 transcript 持久化。归平台。
-- 治理面：服务端白名单裁剪、scope、预算扣减、
-  审批、审计和撤销传播。归平台；erix 不实施
-  安全策略，调用方负责
-  （`erix-llm-kit/README_cn.md:24`）。
-- 连接器：用户环境中主动拨出的守护进程；
-  发现本地工具、校验参数、执行工具、缓存待交
-  结果。归用户；平台不能直接访问该环境。
+- **控制面**（平台）：账号、场景（agent）定义、凭证、session/run 元数据、审计。
+- **数据面**（平台）：场景面 API、SSE、run 执行、事件账本、transcript 持久化。
+- **治理面**（平台）：服务端工具面裁剪、字节配额、审计、凭证撤销传播。
+- **模型面**（委托）：LiteLLM 负责模型、额度、限流、花费。
+- **执行面**（调用方）：调用方后端执行自己的工具；平台不接触它的内网、文件、凭据。
 
-执行器是平台内的结构化函数端口，不是 MCP 服务。
-MCP 只用于边界适配：连接器可把用户本地 MCP
-`tools/list` 映射为 manifest/`tools/call` 映射为
-本地执行；平台另提供 MCP server 给外部 agent。
-引擎到执行器不经 MCP。erix 的 MCP 客户端属于
-CLI，设计为单一代理工具，且 `src/` 无实现；
-本平台应由独立边界适配器实现，不能假定库内
-已有 MCP client（`erix-llm-kit/docs/mcp-design.md:5-11`；
-`erix-llm-kit/src/loop/note-prompt-hint.js:111`；
-`erix-llm-kit/src/loop/tool-result-ttl.js:282-283`；
-`erix-llm-kit/src/loop/run-snapshot-executor.js:24`）。
+引擎是库：`runToolLoop` 一个函数，宿主注入 `executeTool`、`store`、`provider`、`modelConfig`。
+队列、调度、重试、reaper、超时、安全策略**全部归本平台**——这是引擎明文推给宿主的边界。
 
-首消费者是 ai-strategy-board 页面内问答：浏览器用
-自己的 cookie 连自己的后端，后端持平台 key 并逐帧
-转发 SSE；**消费者面是 HTTP + SSE，该后端不引入
-WebSocket**（它不执行工具，因此也不是连接器）。
+## 4. session 与 run
 
-pi **不是第二消费者，而是 MCP 边界的验收探针**：它跑在
-本机、与平台同 owner 同 key 同信任域，只能用来证明
-边界协议对外可用，**不计入租户**。把它算作消费者会让
-「第二个消费者已出现」这条判据永久为真，闸门等于常开。
-另有一条风险要写住：pi 起平台 session、其连接器又拨回
-同一台机器与同一批路径，构成同信任域嵌套执行，预算与
-allowlist 必须按两条独立消耗计。
+**session 永不过期，不做归档。** 平台视角里「活跃」与「历史」没有区别：所有读写都带
+`session_id`，列表按 `created_at` 倒序分页即可。归档是调用方自己的事。
 
-## 4. Session 与 run 映射
+| 概念 | 生命周期 | 存什么 |
+|---|---|---|
+| **agent（场景）** | 长期 | name、model、system_prompt、endpoint、credential、ip_allowlist |
+| **session** | 永久 | 归属 agent、**创建时的 agent 快照**、消息序列、当前 run 指针 |
+| **run** | 短命（一次用户消息到终局） | 引擎状态、用量、**该 run 的 tools 快照**、终局 |
 
-一个 session 是一串 run，不是一个长期运行的
-`runToolLoop`。每条新用户消息创建新 `run_id`；
-resume 则复用被中断 run 的 `run_id`。session
-保存序列、当前 run 与完整对话，run 保存单轮
-引擎状态、用量、快照和终局。
+**三条固定规则**：
 
-新消息先由平台事务写入消息和幂等记录，再由
-worker 取出并把会话历史投影为本次 run 的输入。
-在执行前调用官方入口
-`appendUserTurn(store,{key,text,messageId})`；
-`key` 使用该 run 的 transcript 视图键，
-`messageId` 稳定绑定 API 幂等键。该入口会幂等
-预写用户轮，并先结清尾部悬空 `tool_use`
-（`erix-llm-kit/src/store/append-user-turn.js:191-214,262-270`）。
+1. `system_prompt` 属于 agent；session 创建时**快照**一份 agent 配置（为了 audit——
+   三个月后要能回答「这个 session 当时用的是哪版 prompt」）。改 agent 只影响新 session。
+2. `tools` 属于 **run**，由调用方在每次发消息时给。一个 run 内工具集不变，下一个 run 可以变。
+   不冻结、不做版本、不做 hash 校验——工具变了就是下一个 run 的事。
+3. **新消息 = 隐式打断上一个 run**（见 §6）。
 
-`store` 由平台实现并落平台数据库；adapter 把
-run transcript、快照与 partial recovery 行映射到
-数据库，不把唯一副本留在 worker 本地。
-erix 的 `config.run.resume:true` 配合 `store` 和
-原 `config.run.runId` 恢复 transcript、运行状态、
-快照和待执行工具；
-宿主 `executeTool` 必须按 tool id 幂等，不能声称
-外部副作用 exactly-once
-（`erix-llm-kit/README_cn.md:442`）。
+为什么 prompt 冻结而 tools 不冻结：prompt 变了等于换了一个会话（历史语义断裂）；
+工具变了只是能力伸缩，历史仍然有效。
 
-开启 `config.run.partialPersistence` 时必须同时
-开启 `config.run.stream:true`；它保存濒临失败的部分文本，
-供 resume 复用，不是重试策略
-（`erix-llm-kit/src/loop/orchestrator.js:958-960`；
-`erix-llm-kit/docs/host-consumer-contract.md:47-58,1029-1035`）。
+**resume 用原 run 的 tools 快照**，不取当前值，否则重放不一致。
 
-worker 租约过期后，平台 reaper 以数据库中的
-同一 run_id 和 store 执行 resume；先恢复工具账本，
-再继续引擎。连接器掉线不能由 WS 断开推断工具
-未执行。此重启、reaper、fencing 均归平台，
-不是 erix 的职责（`erix-llm-kit/README_cn.md:7-14,442`）。
+## 5. 工具回路
 
-## 11. 部署形态
+一次工具往返（完整时序见 `DATAFLOW.md` 图 2）：
 
-平台为 Node 常驻服务，前置反代负责 TLS、路由、
-限流、WS upgrade 与 SSE 转发；持久状态全在数据库，
-因此反代不要求粘性会话。运行时 Node 版本须满足
-erix 包声明的 Node `>=22`
-（`erix-llm-kit/package.json:6-7`）。
+1. 引擎发出工具调用 → 平台校验工具面 → 写 `tool_calls` 一行（`pending`）
+2. 平台把 `tool.call`（含 `tool_call_id` / `name` / `input`）**推在调用方那条 SSE 上**
+3. 平台侧 `executeTool` 挂起，等两件事之一：POST 到达，或超时
+4. 调用方执行完 → `POST /v1/a/{agent_id}/sessions/{id}/tool-response/{tool_call_id}`
+5. 平台按 `(run_id, tool_call_id)` 幂等入账 → resolve → 引擎继续 → 新事件继续推同一条 SSE
 
-WS 路径要求反代允许 upgrade、保持双向帧、
-关闭连接缓冲，并按实测 idle timeout 配置读写
-超时。SSE 路径要关闭响应缓冲、透传 event-stream，
-并让读超时大于应用 heartbeat 间隔。
+**四条规则**：
 
-long-poll 降级不经过 WS upgrade；反代应允许长
-请求并把上游超时设得大于一次 claim 的 wait
-窗口。到期返回空闲而非错误；客户端用同一
-`claim/complete` 语义重试。超时值均由实际部署
-测量推导，不在本文伪造常数。
+- **幂等键是 `(run_id, tool_call_id)`**。已 `completed` → 返回原结果、不重复触发；
+  `pending` → 接受并触发；不存在 → 404；run 已终局 → 409。**不需要 lease / epoch / fencing。**
+- **`tool.call` 是指令，不是广播**：一个 session 同时只有**一条活动 SSE** 接收 `tool.call`；
+  其余连接是只读观察者（只收 `text.delta` / `usage` 等，不收 `tool.call`）。
+  不写这条，两个浏览器 tab 就是两次副作用。
+- **等待上限必须平台给**（引擎不管）：默认 30s，工具 schema 可声明 `timeoutMs` 覆盖，
+  平台取 `min(声明值, 硬上限)`。**不让模型在调用时填超时。** 到点 → `tool_call` 记 `expired`
+  → run 进 `paused`，推 `tool.call.expired`。
+- **崩溃恢复用引擎的重放策略**：平台设 `replayPolicy: "per-tool-declaration"`；工具默认
+  `replay: "unsafe"`（恢复时不重跑，模型收到 `executionStatus: "interrupted"`），
+  调用方要重放安全的读类工具时显式声明 `replay: "safe"`。
+  **默认值 `always-replay` 会重跑工具**，不设这条等于一次进程崩溃就重复副作用。
 
-连接器不能要求用户环境安装 Node。IIS 反例是
-ASP.NET Core in-process 且没有 Node
-（`ai-strategy-board/docs/iis-deploy.md:1-10`）。
-因此线协议须语言中立；首个 Windows 消费环境
-应可用独立 .NET Worker Service 作连接器，
-不把生命周期绑在 IIS 应用池内。
+## 6. 并发与生命周期
 
-## 12. MVP 切片与押后
+**同进程 async，不起子进程、不起容器。** `runToolLoop` 就是一次 `await`：等网络时让出事件循环，
+45 个并发 run 的 CPU 占用接近 0。
 
-以下是实现后必须存在的可执行门禁；测试文件
-随对应切片创建，不以本设计文档冒充已实现。
+- **并发 run 数上界 = 平台并发配额**，与 session 数无关。一个人走了、他的 run 还挂着，
+  他回来发新消息 → 新 run 起来 → 短暂并存。
+- **新消息到达时，上一个 run 若未终局 → 隐式 `abort` 它**，然后起新 run。
+  不排队、不拒绝（排队会让用户干等一个可能永不返回的工具）。
+- **abort 时若有已派发的工具调用** → `tool_calls` 记 `aborted_after_dispatch` 并写审计：
+  外部副作用**可能已发生**，结果被丢弃。迟到的 POST → 409。不写这条，打断一次就账实不符。
+- **新 run 必须等旧 run 完全不再写 `store` 之后才启动**，否则两条 run 会并发写同一份 transcript。
+- **`paused` 不自动恢复**（否则循环），不占内存、不占 worker，只占数据库行。
+  由 `POST .../resume` 或调用方放弃后自然留在历史里。
 
-**门禁归属**：第 1~5 片归本仓 `agent-platform`；第 6 片归
-首消费者仓 `ai-strategy-board`；第 7 片（MCP 边界探针）
-押后，见本节末的押后清单。
+**真正会卡住全站的不是 await，是同步代码**：大 transcript 的 `JSON.parse/stringify`、
+token 估算、大字符串拼接。判据是「单次事件循环 tick 的同步工作量」，不是「有多少个 await」。
+请求路径上不许整本序列化 transcript。
 
-- 身份与 session API：运行
-  `node --test test/api-sessions.test.js`。
-  断言有效 scope 可建 session；无 scope 为 403；
-  同幂等键同响应，异 payload 为 409。
-- erix run adapter：运行
-  `node --test test/session-run-resume.test.js`。
-  fake provider 完成两轮；杀 worker 后原 run_id
-  resume；同一 messageId 仅出现一次。
-- 连接器 long-poll：运行
-  `node --test test/connector-long-poll.test.js`。
-  两个 claim 不得拿到同一有效 lease；
-  过期 lease 的旧 epoch complete 必拒绝。
-- 工具授权及分页：运行
-  `node --test test/tool-manifest-pages.test.js`。
-  断言服务端采用三方交集；4097 字符结果分段后
-  SHA-256 一致，越权工具在执行前拒绝。
-- WS：运行
-  `node --test test/connector-ws.test.js`。
-  断网重连后先对账原 call，再领新活；
-  与 long-poll 输出相同 call_id 和终局。
-- 首消费者：运行
-  `dotnet test dotnet/tests/Asb.Tests/Asb.Tests.csproj`
-  `--filter FullyQualifiedName~AgentStreamProxy`。
-  断言 cookie 用户可经服务端代理拿到流式 SSE：首条
-  `text.delta` 的时间戳必须明显早于 run 终局（否则
-  就是被整块缓冲了，等于没有流式）；浏览器取消必须
-  传播到上游；API key 不出现在浏览器响应或页面脚本。
-  注意这是 `Asb.Api` 的**第一个流式端点**，仓内现无
-  任何逐帧 flush 的先例。
-- pi MCP 边界探针（**押后，非 MVP**）：运行
-  `node --test test/agent-mcp-probe.test.js`。
-  tools/list 只暴露授权 agent；tools/call 返回
-  session_id，随后能从同一 Agent API 取终局；
-  探针产生的 session 在审计里带探针标记。
+## 7. 部署形态
 
-押后项均要求有事实触发：
+- **单实例 Node 进程起步**（副本数 1），一个进程并发承载多个 run。
+  单实例的代价是三条：进程崩溃时在飞 run 全断（靠 reaper + resume 恢复，不丢数据）；
+  不能滚动升级不中断；不能横向扩。扩容路径是「先补进程间通知，再上多副本」，不需要改协议。
+- 前置反代负责 TLS、路由、限流、SSE 转发。**SSE 路径必须关闭响应缓冲、逐帧 flush**，
+  读超时大于应用心跳间隔；心跳周期与空闲超时**由实测推导**，不写常数。
+- 持久状态全在数据库，反代不要求粘性会话（热路径 await 在单实例下天然满足；上多副本时
+  由进程间通知补齐）。
+- 运行时 Node 版本必须满足引擎声明的最低版本。
+- 部署 `healthz` 端点；容器化时数据目录、密钥、健康检查按全局容器规矩。
 
-- 平台作 MCP server（`/v1/mcp`）：MVP 只做 Agent API
-  （HTTP + SSE）。判据是出现一个**别的 owner 的系统**
-  要把平台 agent 当工具调；在那之前不实现 MCP server。
-- 多租户：判据是出现第一个**非本人 owner** 的 API key
-  且其产生至少一个生产 session；pi 这类同 owner 的本机
-  探针不计入。满足后再评估隔离承诺，并补跨用户
-  session、connector、key 三种越权测试。
-- 人工审批工作流：先有真实工具调用命中需审批
-  策略的审计记录；再定义审批角色和超时结果。
-- 自动重试策略：先用故障注入证明具体故障会
-  造成可恢复损失；以无重复副作用的断言定范围。
-- 多区与水平分片：先有压测证明单库或单队列
-  达到已批准的容量/延迟阈值，再基于测量设计。
-- 工具市场与跨用户共享：先出现两个独立 owner
-  明确要求共享同一工具，并完成身份授权评审。
+## 8. MVP 门禁与押后
+
+门禁是**可执行的测试**，不是文档里的断言。业务代码为 0 时，以下全部**未落地**。
+
+- **场景与凭证**：`node --test test/api-agents.test.js` —— 有效凭证可建 session；
+  无凭证 403；同幂等键同 payload 重放原响应，异 payload 409。
+- **session/run 与 resume**：`node --test test/session-run-resume.test.js` ——
+  fake provider 跑两轮；杀掉 worker 后原 `run_id` resume；同 `message_id` 只出现一次。
+- **工具回路**：`node --test test/tool-roundtrip.test.js` —— `tool.call` 推到 SSE；
+  POST 结果后引擎继续；同 `tool_call_id` 二次 POST 返回原结果且不重复触发；
+  超时后 run 进 `paused` 且推 `tool.call.expired`。
+- **流式与续读**：`node --test test/stream-resume.test.js` —— 首条 `text.delta` 的时间戳
+  明显早于 run 终局（否则就是被整块缓冲了）；拔客户端后按 `Last-Event-ID` 重连，
+  缺失帧全补且 `seq` 无空洞。
+- **隐式打断**：`node --test test/implicit-abort.test.js` —— 工具等待期间发新消息，
+  旧 run 进 `aborted`、`tool_calls` 记 `aborted_after_dispatch`、迟到 POST 得 409。
+- **重放策略**：`node --test test/replay-policy.test.js` —— 未声明 `replay` 的工具在
+  resume 时**不被重跑**，模型收到 `execution_status: "interrupted"`。
+
+**押后项（各挂事实判据，触发前不实现）**：
+
+- **平台作 MCP server**：判据是出现一个**别的 owner 的系统**要把本平台 agent 当工具调。
+- **多租户隔离**：判据是出现第一个非本人 owner 的凭证并产生生产 session。
+- **横向扩容**：判据是压测证明单实例达到已批准的容量/延迟阈值；届时先补进程间通知。
+- **工具结果分页**：判据是出现真实的大结果需求；在此之前用字节配额拒绝，不做分页协议。
+- **接入成本判据**：**已作废**。原「首消费者不超过 400 行」未获批准且无法用测试断言，
+  改为事实判据「首消费者能在不读平台源码的前提下接完」。
