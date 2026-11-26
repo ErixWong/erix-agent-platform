@@ -166,6 +166,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 | `run.completed` / `run.failed` / `run.aborted` | 终局 |
 | `stream.error` | 建流后的错误，随后关闭 |
 | `stream.reset` | 游标过期，附当前快照引用 |
+| `stream.superseded` | 活动资格被新连接取代；本连接降为只读观察者 |
 
 转发与续读判据：
 
