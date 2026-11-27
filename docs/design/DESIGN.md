@@ -81,6 +81,15 @@
 实现引擎的可选 run-state 能力 `saveRunState` / `loadRunState` / `markRunState`。
 缺这三个，恢复只能回到 transcript、回不到崩溃点——「不丢数据」就不成立。
 
+**模型元数据必须嗂给引擎（漏了不报错，只会静默不压缩）。** 引擎推导折叠预算需要
+`contextWindowTokens` 与 `maxOutputTokens` **两个同时可得**；缺一个就推不出预算，
+只能发出 `model_metadata_missing` 并把本 run 的压缩与输出预算**禁用**。所以平台启动 run 时
+必须从模型网关取这两个值嗂进去。失败模式是静默的——跑到上下文超限才发现。
+
+**保留期**：事实级事件（`tool.call` / `tool.result` / `run.*` / 状态迁移）**永久保留**
+（企业审计要求 10 年）；流式碎片（`text.delta` / `reasoning.delta`）**只保留 24 小时**，
+够断线续读即可。分档照引擎的 event-tiers（fact / stream / derived），不自己发明。
+
 ## 5. 工具回路
 
 一次工具往返（完整时序见 `DATAFLOW.md` 图 2）：

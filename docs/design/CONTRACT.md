@@ -194,12 +194,26 @@ POST /v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}
 | `completed` | 返回原结果，**不重复触发**引擎 |
 | `pending` | 接受、标记 `completed`、触发后续 |
 | 不存在 | `404` |
+| `expired`（run 仍 `paused`） | 接受补交：`expired → completed`，记 `recovered_at` 与审计 |
 | `expired` / `aborted_after_dispatch` / run 已终局 | `409 run_terminal` |
 | 同 `tool_call_id` 并发两个不同 payload | 条件更新决胜负（见下），后到者 `409 conflict` |
 
 **`tool_call_id` 的定义**：它就是 `tool_calls.id`（平台生成的 `tcl_…`），不是引擎的 tool_use id。
 引擎那个 id 单独存 `engine_tool_id` 列，唯一键是 `(run_id, engine_tool_id)`。
 SSE 的 `tool.call` 发的是 `tool_call_id`；调用方只看到这一个，不需要知道引擎 id。
+
+**resume 重放时必须复用同一个 `tool_call_id`。** 引擎重放同一个 `engine_tool_id` 时，
+平台**不得**新插一行、**不得**新生成 `tool_call_id`——按 `(run_id, engine_tool_id)` 命中已有行
+并复用它的 `id`。否则调用方拿不到稳定标识，就无法用它做业务侧幂等。
+
+**`paused` 后允许补交。** `expired` 不是终态：若 run 仍处于 `paused`，同一 `tool_call_id` 的
+`tool-response` **接受**（`expired → completed`，记 `recovered_at` 与审计），之后可 `resume`。
+run 已终态则仍 `409 run_terminal`。
+
+**责任边界（重要）**：**防重复副作用是调用方的事，不是平台的。** 调用方用 `tool_call_id` 作为
+业务侧幂等键、在事务开始前检查业务状态，这跟有没有 AI 无关。平台只负责三件：给出稳定的
+`tool_call_id`、把未知结果如实记成 `expired`、留一个补交回填的口。
+平台**不**承诺、也不试图保证外部副作用只发生一次。
 
 **没有 `issued` 状态**：没有租约就没有「已派发但未结算」这一态，`pending` 就是等结果。
 
@@ -229,8 +243,8 @@ SSE 的 `tool.call` 发的是 `tool_call_id`；调用方只看到这一个，不
 
 影响行数为 1 者胜；为 0 者读当前状态返回（`completed` → 原结果；`expired` /
 `aborted_after_dispatch` → `409 run_terminal`）。状态迁移是单向的
-（`pending → completed | expired | aborted_after_dispatch`，无回边），所以不存在
-「先到但被覆盖」的窗口。
+（`pending → completed | expired | aborted_after_dispatch`），**唯一例外**是 run 仍 `paused` 时
+允许 `expired → completed`（补交），该例外在 run 终态后失效。
 
 ### 崩溃恢复的重放策略
 
@@ -317,7 +331,7 @@ ID 生成与单调性按全局 ID 约定（参考实现与单测判据见该约�
 | `session_messages` | id、session_id、run_id、seq、role、body_ref、created_at |
 | `transcript_entries` | id、session_id、run_id、seq、payload_json、created_at |
 | `session_events` | id、session_id、run_id、seq、event、payload_json、created_at |
-| `tool_calls` | id、run_id、session_id、engine_tool_id、name、input_ref、state、result_ref、result_bytes、error_code、created_at、settled_at |
+| `tool_calls` | id、run_id、session_id、engine_tool_id、name、input_ref、state、result_ref、result_bytes、error_code、created_at、settled_at、recovered_at |
 | `idempotency_records` | id、owner_id、method、route、key、payload_hash、status_code、response_json、created_at、expires_at |
 | `audit_records` | id、actor_id、owner_id、agent_id、session_id、run_id、tool_call_id、action、request_id、ip、bytes、truncated、duration_ms、outcome、error_code、created_at |
 
