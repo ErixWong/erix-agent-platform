@@ -90,7 +90,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 
 稳定 code：`invalid_request`、`unauthorized`、`scope_denied`、`not_found`、`conflict`、
 `idempotency_conflict`、`payload_too_large`、`quota_exceeded`、`rate_limited`、
-`run_terminal`、`internal_error`。
+`run_terminal`、`retry_exhausted`、`internal_error`。
 
 **传输失败不得返回成功形状的空结果。**
 
@@ -327,7 +327,7 @@ ID 生成与单调性按全局 ID 约定（参考实现与单测判据见该约�
 | `users` | id、email、status、created_at、updated_at |
 | `agents` | id、owner_id、name、model、system_prompt、endpoint_slug、credential_hash、ip_allowlist_json、budget_usd、budget_period、gateway_key_ref、status、created_at、updated_at |
 | `sessions` | id、agent_id、owner_id、agent_snapshot_json、state、current_run_id、created_at、updated_at |
-| `runs` | id、session_id、seq、state、tools_snapshot_json、engine_state_json、token_count、worker_id、heartbeat_at、started_at、ended_at、created_at |
+| `runs` | id、session_id、seq、state、tools_snapshot_json、engine_state_json、token_count、attempt、worker_id、heartbeat_at、started_at、ended_at、created_at |
 | `session_messages` | id、session_id、run_id、seq、role、body_ref、created_at |
 | `transcript_entries` | id、session_id、run_id、seq、payload_json、created_at |
 | `session_events` | id、session_id、run_id、seq、event、payload_json、created_at |

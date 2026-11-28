@@ -2,6 +2,11 @@
 
 > 定位的权威表述在仓库根 `README.md`，本文不复述，只写边界与机制。
 
+> **用词警告**：引擎（erix-agent）的 `session` **不是本文的 session**。引擎的 `session.id` 就是
+> `runId`，同一个值；引擎里没有「多轮会话」这个概念。本文的 `session` = 多条消息的会话，
+> 一个 session 里有多个 `run`；把 run 交给引擎时，`runId` 走的是引擎的 `session.id` 位置。
+> 引擎的 `round` 是更细的粒度：一个 run 内可能有好几次模型往返。
+
 ## 1. 目标与非目标
 
 **目标**：业务系统以「一次建场景 + 一条 SSE + 若干 POST」接入，获得一个可多轮对话、
@@ -185,3 +190,38 @@ token 估算、大字符串拼接。判据是「单次事件循环 tick 的同�
 - **横向扩容**：判据是压测证明单实例达到已批准的容量/延迟阈值。届时的最小机制不是 lease/fencing
   协议，而是一条原子领取：`UPDATE runs SET worker_id = ? WHERE id = ? AND worker_id IS NULL`。
 - **工具结果分页**：判据是出现真实的大结果需求；在此之前用字节配额拒绝，不做分页协议。
+
+## 9. 失败与告警
+
+### 重试分类（不是所有失败都该重试）
+
+| 故障 | 重试 | 由谁 | 说明 |
+|---|---|---|---|
+| 模型 provider 超时 / 5xx | 是 | **引擎** | 引擎自带 `config.timing.retry`，平台不包第二层 |
+| 工具等待超时 | **否** | — | 重试等于重复副作用。进 `paused`，等补交或放弃 |
+| worker 崩溃（心跳丢失） | 是 | 平台 reaper | 用**同一 `runId`** resume |
+| 数据库瞬时错误（死锁 / 连接断） | 是 | 平台 | 指数退避 + jitter |
+| 契约错误（4xx、schema 不合法） | **否** | — | 直接 `failed`，重试只是浪费 |
+| 额度耗尽 | 否 | — | `paused`，等充值 |
+| SSE 推送失败 | 否 | — | 靠 `Last-Event-ID` 重连补，服务端不重推 |
+
+### reaper 重试算法
+
+- `runs.attempt` 每次 resume 加一，上限 **3**；到顶 → `failed`，`error_code = retry_exhausted`，写审计。
+- 退避 1s → 2s → 4s，加 ±20% jitter（避免多个 run 同时被拉起撞在一起）。
+- 重试期间状态仍为 `running`，对客户端不可见；只有进 `paused` / `failed` 才推事件。
+- **重试是安全的，前提是 resume 时 unsafe 工具不重跑**（引擎 `replayPolicy: per-tool-declaration`
+  的保证）。这条前提不成立，整套重试策略就不成立。
+
+### 告警（v1 单 owner 私有部署：一个 webhook + 一个邮箱，不建告警系统）
+
+| 事件 | 阈值 | 为什么 |
+|---|---|---|
+| `run.failed` 速率 | > N/分钟 | 模型或工具批量挂 |
+| `paused` 堆积 | > N 个且 > 1 小时 | 调用方不回话，或额度耗尽 |
+| reaper 连续回收 | > N 个/分钟 | worker 在反复崩，不是偶发 |
+| `model_metadata_missing` | **出现即报** | 压缩被静默关闭，跑到超窗才发现 |
+| 网关 `quota_exceeded` 连续 | > N 次 | 额度配置错了 |
+| DB 连接池等待 | > X ms | 平台与网关共用实例，可能被对方拖死 |
+
+告警正文必须带 `run_id`、`session_id`、`request_id`、`error_code`；否则收到也只能靠猜。
