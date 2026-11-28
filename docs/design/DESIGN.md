@@ -68,7 +68,7 @@
 | 概念 | 生命周期 | 存什么 |
 |---|---|---|
 | **agent（场景）** | 长期 | name、model、system_prompt、endpoint、credential、ip_allowlist |
-| **session** | 永久 | 归属 agent、**创建时的 agent 快照**、消息序列、当前 run 指针 |
+| **session** | 永久 | 归属 agent、**创建时的 agent 快照**、消息序列、指向本次执行的内部字段 |
 | **一次回答（`response`）** | 短命（一条用户消息到答完） | 引擎状态、用量、**本次的 tools 快照**、终局；内部记在 `runs` 表 |
 
 **三条固定规则**：
@@ -170,7 +170,7 @@ token 估算、大字符串拼接。判据是「单次事件循环 tick 的同�
 
 - **场景与凭证**：`node --test test/api-agents.test.js` —— 有效凭证可建 session；
   无凭证 403；同幂等键同 payload 重放原响应，异 payload 409。
-- **session 与 resume**：`node --test test/session-run-resume.test.js` ——
+- **session 与 resume**：`node --test test/session-resume.test.js` ——
   fake provider 跑两轮；杀掉 worker 后原 `run_id` resume；同 `message_id` 只出现一次。
 - **工具回路**：`node --test test/tool-roundtrip.test.js` —— `tool.call` 推到 SSE；
   POST 结果后引擎继续；同 `tool_call_id` 二次 POST 返回原结果且不重复触发；
