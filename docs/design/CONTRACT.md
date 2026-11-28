@@ -109,7 +109,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 
 ### running
 
-- 进入：worker 取得该 run 并启动引擎。
+- 进入：worker 取得这一次执行并启动引擎。
 - 退出：等工具 → `waiting_tool`；正常终局 → `completed`；异常 → `failed`；
   abort → `aborted`；超预算 → `paused`。
 - 掉线：SSE 断开**不取消本次执行**；worker 失联由 reaper 用同一内部 `run_id` 从账本 resume。
@@ -131,17 +131,17 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 ### completed
 
 - 进入：引擎成功终局且 transcript/usage 已提交。
-- 退出：追加新消息后起**新 run** → `queued`（本 run 保持终局）。
+- 退出：追加新消息后起**新的一次执行** → `queued`（本次保持终局）。
 
 ### failed
 
 - 进入：不可恢复的模型、工具、持久化或协议错误。
-- 退出：新消息起新 run。可恢复故障只有明确分类后才允许 resume。
+- 退出：新消息起新的一次执行。可恢复故障只有明确分类后才允许 resume。
 
 ### aborted
 
 - 进入：有权调用者 abort，或凭证撤销传播，或**新消息隐式打断**。
-- 退出：本 run 终态；新消息起新 run。
+- 退出：本次终态；新消息起新的一次执行。
 - **若 abort 时有已派发的工具调用**：`tool_calls` 记 `aborted_after_dispatch` 并写审计；
   迟到的 `tool-response` → `409 run_terminal`。
 
@@ -244,7 +244,7 @@ run 已终态则仍 `409 run_terminal`。
 影响行数为 1 者胜；为 0 者读当前状态返回（`completed` → 原结果；`expired` /
 `aborted_after_dispatch` → `409 run_terminal`）。状态迁移是单向的
 （`pending → completed | expired | aborted_after_dispatch`），**唯一例外**是 这一次回答仍 `paused` 时
-允许 `expired → completed`（补交），该例外在 run 终态后失效。
+允许 `expired → completed`（补交），该例外在本次终态后失效。
 
 ### 崩溃恢复的重放策略
 
