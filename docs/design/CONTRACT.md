@@ -258,13 +258,13 @@ run 已终态则仍 `409 run_terminal`。
 `erix.executionStatus: "interrupted"` 是引擎内部事实，`onWire: false`，模型看不到它。
 所以验收要看「引擎是否重新调用了 executeTool」与「模型收到的正文」，不要断言某个字段名。
 
-### 新 run 起跑前的必做一步
+### 每次执行起跑前的必做一步
 
-起新 run 前，平台必须调引擎的 `appendUserTurn(store, { key, text, messageId })`：
+起一次执行前，平台必须调引擎的 `appendUserTurn(store, { key, text, messageId })`：
 它幂等预写用户轮，并尝试结清尾部悬空的 `tool_use`。返回值的 `unsettledToolUses` 只有
 `settled` / `refused` 两种，`refused` 带 `reason`（宿主缺 `loadRawRows` 时为 `ledger_probe_absent`）。
 
-**`refused` 不得被忽略**：此时不得把这份历史送进新的 provider 请求，run 直接进 `failed`
+**`refused` 不得被忽略**：此时不得把这份历史送进新的 provider 请求，本次执行直接进 `failed`
 并写明原因。它只针对「尾部存在未结清 `tool_use`」这一形状，不是无条件的兜底。
 
 ### 活动 SSE 的转移
@@ -289,7 +289,7 @@ run 已终态则仍 `409 run_terminal`。
 模型可见的工具集合 = **调用方本次传入的 `tools`**，经服务端裁剪：
 
 - 名称与 schema 校验（拒绝空名、超长、非法 JSON Schema）。
-- 单 run 工具数量上限。
+- 单次执行的工具数量上限。
 - 单次 `input` 与单次 `result` 字节上限（见配额）。
 - 未通过裁剪的工具**不得**送进引擎的工具定义，也不依赖模型自行守约。
 
@@ -300,7 +300,7 @@ run 已终态则仍 `409 run_terminal`。
 
 | 维度 | 计量 | 超限 |
 |---|---|---|
-| 模型额度 | 委托模型网关（`max_budget` + `budget_duration`），库存真相 | `quota_exceeded`，run 进 `paused` |
+| 模型额度 | 委托模型网关（`max_budget` + `budget_duration`），库存真相 | `quota_exceeded`，本次执行进 `paused` |
 | 请求次数 | 每凭证的 API 请求数 | `rate_limited` |
 | 字节 | 请求体、`tools` 定义、工具结果、SSE 事件累计 | `payload_too_large` / `quota_exceeded` |
 
@@ -311,7 +311,7 @@ run 已终态则仍 `409 run_terminal`。
 1. 事务把凭证标 `revoked` 并写审计。
 2. 查出该凭证绑定的非终态 session，写 `abort_requested`。
 3. 唤醒 worker；worker 在每轮与工具派发前检查凭证状态。
-4. 已开 SSE 收到 `run.aborted` 后关闭；失联 worker 由 reaper 终结。
+4. 已开 SSE 收到 `response.aborted` 后关闭；失联 worker 由 reaper 终结。
 5. 撤销后的 `tool-response` → `401`。
 
 ## 5. 数据模型
@@ -398,7 +398,7 @@ aborted_after_dispatch；`idempotency_records` = in_progress/completed/failed。
 
 ### 审计字段
 
-每条审计包含：谁发起（`actor_id`）、以谁的身份（`owner_id`）、哪个场景/会话/run/工具
+每条审计包含：谁发起（`actor_id`）、以谁的身份（`owner_id`）、哪个场景/会话/这一次回答/工具
 （`agent_id` / `session_id` / `run_id` / `tool_call_id`）、动作、请求/结果字节数、
 是否截断、耗时、结局、错误码、`request_id`、来源 IP、`created_at`。
 敏感正文只存受控引用或 hash。
