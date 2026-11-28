@@ -13,7 +13,7 @@
 
 ```
 业务后端 ──POST /sessions────────────▶ 平台
-        ◀──SSE /sessions/{id}/events──  （text.delta / tool.call / run.completed …）
+        ◀──SSE /sessions/{id}/events──  （text.delta / tool.call / response.completed …）
         ──POST /tool-response/{call_id}▶  （执行完的工具结果）
 ```
 
@@ -35,7 +35,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `docs/design/DESIGN.md` | 目标与边界、落点与委托、分层、session↔run、工具回路、并发与生命周期、部署、MVP 门禁与押后 |
+| `docs/design/DESIGN.md` | 目标与边界、落点与委托、分层、session 与一次回答、工具回路、并发与生命周期、部署、MVP 门禁与押后 |
 | `docs/design/CONTRACT.md` | API 面、session 状态机、工具回路协议、授权与配额、数据模型、安全 |
 | `docs/design/DATAFLOW.md` | 两张图（主数据流 + 一次工具调用往返）与节点归属表 |
 

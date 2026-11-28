@@ -20,8 +20,8 @@ flowchart TB
     SES[("sessions · runs · session_messages<br/>session_events · transcript_entries")]
     TCL[("tool_calls<br/>(run_id, engine_tool_id) 唯一")]
     AUD[("audit_records")]
-    WRK["worker：领取 run 并执行"]
-    ERX["引擎 runToolLoop<br/>tools 来自本次 run 的声明"]
+    WRK["worker：领取一次执行并跑"]
+    ERX["引擎 runToolLoop<br/>tools 来自本次声明"]
     EXE["executeTool 端口<br/>推 tool.call 后挂起等待"]
     SSE["SSE 出口<br/>先写事件账本再发 · seq 游标"]
     RPR["reaper：心跳判死 + resume"]
@@ -38,9 +38,9 @@ flowchart TB
   BE ==>|"POST /tool-response/{call_id}（上行）"| API
   ADM -.->|"建场景 · 凭证 · 额度"| API
   API --> IDM
-  API ==>|"同事务：消息 + 幂等 + run 入队"| SES
+  API ==>|"同事务：消息 + 幂等 + 入队"| SES
   SES --> WRK
-  WRK ==>|"每 run 注入 tools 快照"| ERX
+  WRK ==>|"每次执行注入 tools 快照"| ERX
   ERX ==>|工具调用| EXE
   EXE ==>|写 pending 行| TCL
   EXE ==>|推 tool.call| SSE
@@ -80,7 +80,7 @@ sequenceDiagram
   else 等待超时
     X->>L: pending → expired
     X->>S: 推 tool.call.expired
-    Note over E: run 进 paused，释放 worker
+    Note over E: 进 paused，释放 worker
   else 引擎被 abort（新消息隐式打断）
     X->>L: 记 aborted_after_dispatch + 审计
     B->>X: 迟到的 POST

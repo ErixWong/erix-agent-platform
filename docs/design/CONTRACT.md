@@ -30,11 +30,11 @@
 
 | 凭证 | 方法 | 路径 | 用途 |
 |---|---|---|---|
-| 场景凭证 | POST | `/v1/a/{agent_id}/sessions` | 建 session 并跑第一个 run；响应含会话票据 |
-| 场景凭证 | GET | `/v1/a/{agent_id}/sessions/{sid}` | 读 session、当前 run 与终局摘要 |
-| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/messages` | 追加一条用户消息并起新 run |
-| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/abort` | 中止当前 run |
-| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复 `paused` 的 run |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions` | 建 session 并跑第一次回答；响应含会话票据 |
+| 场景凭证 | GET | `/v1/a/{agent_id}/sessions/{sid}` | 读 session、本次回答与终局摘要 |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/messages` | 追加一条用户消息并起新的一次执行 |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/abort` | 中止当前这一次回答 |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复 `paused` 的那次执行 |
 | 会话票据 | GET | `/v1/a/{agent_id}/sessions/{sid}/events` | **SSE**，支持游标续读 |
 | 会话票据 | POST | `/v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}` | 交回工具执行结果 |
 | 无 | GET | `/healthz` | 存活探针（不鉴权，只回进程状态） |
@@ -49,8 +49,8 @@ GET，靠 chunked 传输逐帧下发。依据：消费方可能是握不住长 s
 
 ```json
 POST /v1/a/{agent_id}/sessions
-{ "text": "首条消息", "tools": [ /* 本 run 可用的工具定义 */ ] }
-→ 202 { "session_id", "run_id", "state", "event_cursor",
+{ "text": "首条消息", "tools": [ /* 本次可用的工具定义 */ ] }
+→ 202 { "session_id", "state", "event_cursor",
          "session_token", "token_expires_at" }
 ```
 
@@ -58,12 +58,12 @@ POST /v1/a/{agent_id}/sessions
 
 ```json
 POST /v1/a/{agent_id}/sessions/{sid}/messages
-{ "text": "…", "tools": [ /* 本 run 的工具定义，必传 */ ], "message_id": "调用方稳定 ID" }
-→ 202 { "message_id", "run_id", "state" }
+{ "text": "…", "tools": [ /* 本次的工具定义，必传 */ ], "message_id": "调用方稳定 ID" }
+→ 202 { "message_id", "state" }
 ```
 
-- `tools` **每次必传**。它不是"增量对话"的一部分，是这个 run 的能力声明；不传就没法确定工具面。
-- `tools` 在 session 创建时的那一份**只属于第一个 run**，不写进 session。
+- `tools` **每次必传**。它不是"增量对话"的一部分，是这一次回答的能力声明；不传就没法确定工具面。
+- `tools` 在 session 创建时的那一份**只属于第一次回答**，不写进 session。
 - `message_id` 由调用方给，稳定绑定幂等键；缺省时平台生成并回传。
 - **`message_id` 与 `Idempotency-Key` 同时出现且不相等时，一律 `400 invalid_request`**——
   不接受两个身份同时声明。只给 header 时，平台生成 `message_id` 并在响应里回传。
@@ -74,8 +74,8 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 **owner、HTTP 方法、路由模板、key**（四元组）。平台持久化 payload hash、状态码与响应体。
 同 key 同 payload → 重放原响应；同 key 异 payload → `409 idempotency_conflict`。
 
-建 session 的重放返回原 `session_id` 与 `run_id`，不再排一次任务。
-追加消息的 key 同时成为 `message_id`；消息入库、幂等记录、run 入队在同一事务提交。
+建 session 的重放返回原 `session_id`，不再排一次任务。
+追加消息的 key 同时成为 `message_id`；消息入库、幂等记录、入队在同一事务提交。
 
 `idempotency_records` 按 `expires_at` 过期清理（见 §5）。
 
@@ -96,7 +96,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 
 ## 2. session 状态机
 
-状态是 **session 当前 run 的投影**。session 自身不存第二份状态，只存 `current_run_id`。
+状态是 **session 当前这一次回答的投影**。session 自身不存第二份状态，只存指向本次执行的内部字段。
 每次迁移先提交数据库与事件账本，再发 SSE。
 
 七个状态：`queued` · `running` · `waiting_tool` · `paused` · `completed` · `failed` · `aborted`
@@ -112,7 +112,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 - 进入：worker 取得该 run 并启动引擎。
 - 退出：等工具 → `waiting_tool`；正常终局 → `completed`；异常 → `failed`；
   abort → `aborted`；超预算 → `paused`。
-- 掉线：SSE 断开**不取消 run**；worker 失联由 reaper 用同一 `run_id` 从账本 resume。
+- 掉线：SSE 断开**不取消本次执行**；worker 失联由 reaper 用同一内部 `run_id` 从账本 resume。
 
 ### waiting_tool
 
@@ -155,15 +155,15 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 | `event:` | 载荷要点 |
 |---|---|
 | `session.accepted` | 建 session / 追加消息入队完成 |
-| `run.started` | worker 领取成功 |
+| `response.started` | worker 领取成功 |
 | `text.delta` | 文本增量 |
 | `reasoning.delta` | 推理增量（可关） |
 | `tool.call` | `tool_call_id`、`name`、`input`、`timeout_ms` |
 | `tool.result` | `tool_call_id`、`ok`、摘要 |
 | `tool.call.expired` | 等待超时 |
-| `usage` | 按 run 累计 |
-| `run.state` | 状态迁移 |
-| `run.completed` / `run.failed` / `run.aborted` | 终局 |
+| `usage` | 按本次执行累计 |
+| `response.state` | 状态迁移 |
+| `response.completed` / `response.failed` / `response.aborted` | 终局 |
 | `stream.error` | 建流后的错误，随后关闭 |
 | `stream.reset` | 游标过期，附当前快照引用 |
 | `stream.superseded` | 活动资格被新连接取代；本连接降为只读观察者 |
@@ -194,8 +194,8 @@ POST /v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}
 | `completed` | 返回原结果，**不重复触发**引擎 |
 | `pending` | 接受、标记 `completed`、触发后续 |
 | 不存在 | `404` |
-| `expired`（run 仍 `paused`） | 接受补交：`expired → completed`，记 `recovered_at` 与审计 |
-| `expired` / `aborted_after_dispatch` / run 已终局 | `409 run_terminal` |
+| `expired`（这一次回答仍 `paused`） | 接受补交：`expired → completed`，记 `recovered_at` 与审计 |
+| `expired` / `aborted_after_dispatch` / 这一次回答已终局 | `409 run_terminal` |
 | 同 `tool_call_id` 并发两个不同 payload | 条件更新决胜负（见下），后到者 `409 conflict` |
 
 **`tool_call_id` 的定义**：它就是 `tool_calls.id`（平台生成的 `tcl_…`），不是引擎的 tool_use id。
@@ -206,7 +206,7 @@ SSE 的 `tool.call` 发的是 `tool_call_id`；调用方只看到这一个，不
 平台**不得**新插一行、**不得**新生成 `tool_call_id`——按 `(run_id, engine_tool_id)` 命中已有行
 并复用它的 `id`。否则调用方拿不到稳定标识，就无法用它做业务侧幂等。
 
-**`paused` 后允许补交。** `expired` 不是终态：若 run 仍处于 `paused`，同一 `tool_call_id` 的
+**`paused` 后允许补交。** `expired` 不是终态：若 这一次回答仍处于 `paused`，同一 `tool_call_id` 的
 `tool-response` **接受**（`expired → completed`，记 `recovered_at` 与审计），之后可 `resume`。
 run 已终态则仍 `409 run_terminal`。
 
@@ -243,7 +243,7 @@ run 已终态则仍 `409 run_terminal`。
 
 影响行数为 1 者胜；为 0 者读当前状态返回（`completed` → 原结果；`expired` /
 `aborted_after_dispatch` → `409 run_terminal`）。状态迁移是单向的
-（`pending → completed | expired | aborted_after_dispatch`），**唯一例外**是 run 仍 `paused` 时
+（`pending → completed | expired | aborted_after_dispatch`），**唯一例外**是 这一次回答仍 `paused` 时
 允许 `expired → completed`（补交），该例外在 run 终态后失效。
 
 ### 崩溃恢复的重放策略
