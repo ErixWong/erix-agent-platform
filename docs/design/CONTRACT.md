@@ -16,8 +16,12 @@
 
   **没有续票端点。票据过期就是失败**（`401 unauthorized`），调用方自己再取一张。
   取的地方是**每个动作类请求的响应**：建 session、追加消息、abort、resume 成功时都回一张
-  新票据（覆盖旧的）。所以只要调用方还在说话，手里总有新鲜票据；停了 8 小时，发一条消息
-  就又拿到一张，然后再开 SSE。
+  新票据。所以只要调用方还在说话，手里总有新鲜票据；停了 8 小时，发一条消息就又拿到一张。
+
+  **一个 session 同时只有一张有效票据。** 票据状态就放在 `runs` 行上（`ticket_hash` /
+  `ticket_expires_at` / `ticket_revoked_at`），发新票就是覆盖这三列，旧票自动作废。
+  **可以手工吊销**：置 `ticket_revoked_at` 后，该票立即失效——已开的 SSE 断开、`tool-response`
+  返回 `401`。**吊销票据不影响 session 本身**（消息照样能用场景凭证发，发了又给一张新票）。
 
 为什么分两档：场景凭证泄漏 = 该场景下所有 session 都能被读写；会话票据泄漏只影响一个 session，
 且几分钟后失效。**工具结果回传是写入语义，所以用短票据，不用长期凭证。**
@@ -42,6 +46,7 @@
 | 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复停着的会话；请求体带 `tools`（用新工具，不取旧快照） |
 | 会话票据 | GET | `/v1/a/{agent_id}/sessions/{sid}/events` | **SSE**，支持游标续读 |
 | 会话票据 | POST | `/v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}` | 交回工具执行结果 |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/revoke-ticket` | **吊销当前会话票据**（票据泄漏、浏览器关闭、调用方重启） |
 | 无 | GET | `/healthz` | 存活探针（不鉴权，只回进程状态） |
 
 **`session_id` 与引擎的 `run_id` 是同一个值**：对外一律叫 `session_id`（调用方只认这个词），
@@ -157,6 +162,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 | `stream.error` | 建流后的错误，随后关闭 |
 | `stream.reset` | 游标过期，附当前快照引用 |
 | `stream.superseded` | 活动资格被新连接取代；本连接降为只读观察者 |
+| `session.disabled` | 账号被禁用，本连接随即关闭 |
 
 转发与续读判据：
 
@@ -296,6 +302,18 @@ run 已终态则仍 `409 run_terminal`。
 
 预算耗尽转 `paused` 或 `failed` 由场景配置决定；**不得静默截断后报告完整成功**。
 
+### 用户禁用
+
+`users.status = disabled` 时，该用户名下**所有 session 立即不可用**，不是等它下次请求才拒：
+
+1. 事务把 `users.status` 置 `disabled`，写审计。
+2. 查出该用户名下所有非终局会话，置 `ticket_revoked_at`（票据全废）+ 发布中止信号。
+3. 在跑的调用 abort；`runs.termination_reason` 由引擎落 `aborted`。
+4. 已开 SSE 推 `session.disabled` 后关闭。
+5. 之后所有请求（含 `tool-response`）一律 `401`，重开也不给新票。
+
+**用户禁用是会话级联的，不需要逐个吊销 session**——判据只看 `users.status`。
+
 ### 凭证撤销
 
 1. 事务把凭证标 `revoked` 并写审计。
@@ -334,6 +352,7 @@ run 已终态则仍 `409 run_terminal`。
 |---|---|
 | `agent_id` / `owner_id` | 归属（平台的概念，引擎不关心） |
 | `agent_prompt_hash` | 本次调用用的 system_prompt 的 hash（agent 改了立刻生效，所以审计靠 hash 留痕，不靠快照） |
+| `ticket_hash` / `ticket_expires_at` / `ticket_revoked_at` | **唯一一张有效会话票据**的 hash、过期时刻、吊销时刻。发新票 = 覆盖；吊销 = 置 `ticket_revoked_at` |
 | `parked_reason` | `NULL` = 没停着；见 §2 |
 | `attempt` | reaper 重试次数，上限 3 |
 | `worker_id` / `heartbeat_at` | 单实例下 worker 标识；reaper 判死用 |
