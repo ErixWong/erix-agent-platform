@@ -39,6 +39,9 @@
 | 会话票据 | POST | `/v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}` | 交回工具执行结果 |
 | 无 | GET | `/healthz` | 存活探针（不鉴权，只回进程状态） |
 
+**`session_id` 与引擎的 `run_id` 是同一个值**：对外一律叫 `session_id`（调用方只认这个词），
+库里的列名沿用引擎的 `run_id`（引擎形状如此）。两者不并存、不转换。
+
 **消费者面一律 HTTP + SSE，不开 WebSocket。** 上行动作都是普通 POST；下行是一条响应体不结束的
 GET，靠 chunked 传输逐帧下发。依据：消费方可能是握不住长 socket 的 serverless，
 且 SSE 自带 `Last-Event-ID` 续读。
@@ -94,56 +97,35 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 
 **传输失败不得返回成功形状的空结果。**
 
-## 2. session 状态机
+## 2. 会话与调度状态
 
-状态是 **session 当前这一次回答的投影**。session 自身不存第二份状态，只存指向本次执行的内部字段。
-每次迁移先提交数据库与事件账本，再发 SSE。
+**会话 = 引擎的 `runs` 一行。** 引擎没有 `status` 列，只有 `termination_reason`
+（`NULL` = 没结束，在飞或崩了）与 `verification_status`。轮级同理，只有 `closed_at IS NULL`。
 
-七个状态：`queued` · `running` · `waiting_tool` · `paused` · `completed` · `failed` · `aborted`
+平台**不维护第二套状态机**。`queued` / `running` / `waiting_tool` 全是**内存态**，
+不落库——它们回答的是"此刻这个进程在干什么"，进程没了它们就没有意义。
 
-### queued
+平台只在 `runs` 行上加一列：
 
-- 进入：建 session、追加消息、显式 resume 的事务提交后。
-- 退出：worker 领取 → `running`；abort → `aborted`；不可恢复输入错误 → `failed`。
-- 掉线：客户端断流不影响队列。
+| 列 | 取值 | 表达什么 |
+|---|---|---|
+| `parked_reason` | `NULL` / `tool_timeout` / `quota_exhausted` | **NULL = 没停着**。非空 = 故意停着等外部条件（等调用方补交工具结果、等额度） |
 
-### running
+为什么要这一列：进程重启后，reaper 看到 `termination_reason IS NULL` 会直接 resume；
+但"等调用方补交"与"该被回收"在引擎的形状里长得一模一样。没有这一列就分不开。
 
-- 进入：worker 取得这一次执行并启动引擎。
-- 退出：等工具 → `waiting_tool`；正常终局 → `completed`；异常 → `failed`；
-  abort → `aborted`；超预算 → `paused`。
-- 掉线：SSE 断开**不取消本次执行**；worker 失联由 reaper 用同一内部 `run_id` 从账本 resume。
+**终局只看引擎**：`termination_reason` 有值即为终局，平台按 `termination_detail` /
+`termination_error_code` 分流，不自己判。
 
-### waiting_tool
+| 引擎的 `termination_reason` | 平台怎么呈现 |
+|---|---|
+| `aborted` | 推 `turn.aborted` |
+| `failed` / `persistence_failed` | 推 `turn.failed`，带 `termination_error_code` |
+| 其余（`end_turn` / `judge_done` / `no_tool` / `stall` / `max_rounds_cap` / `continuation_exhausted` / `final_guard_unverified` / `budget_below_working_set`） | 推 `turn.completed`，reason 原样带上 |
 
-- 进入：平台校验工具面后写入 `tool_calls` 的 `pending` 行，并把 `tool.call` 推到活动 SSE。
-- 退出：结果入账 → `running`；等待超时 → `paused`；工具报错 → 由引擎决定 `running` 或 `failed`；
-  abort → `aborted`。
-- 掉线：SSE 断开不推断工具未执行；重连补发 `tool.call`（调用方按 `tool_call_id` 去重）。
-- **一个 session 同时只有一条活动 SSE 接收 `tool.call`**，其余为只读观察者。
+`verification_status` **单独呈现**，不并进终局：`verified` / `unverified` / `skipped` / `error`
+是独立维度（guard 跑没跑过不是任何字段的函数）。
 
-### paused
-
-- 进入：工具等待超时、超预算、或可恢复故障。
-- 退出：`POST .../resume` → `queued`；abort → `aborted`。**不自动恢复。**
-- 掉线：保持 `paused`；不占 worker、不占内存。
-
-### completed
-
-- 进入：引擎成功终局且 transcript/usage 已提交。
-- 退出：追加新消息后起**新的一次执行** → `queued`（本次保持终局）。
-
-### failed
-
-- 进入：不可恢复的模型、工具、持久化或协议错误。
-- 退出：新消息起新的一次执行。可恢复故障只有明确分类后才允许 resume。
-
-### aborted
-
-- 进入：有权调用者 abort，或凭证撤销传播，或**新消息隐式打断**。
-- 退出：本次终态；新消息起新的一次执行。
-- **若 abort 时有已派发的工具调用**：`tool_calls` 记 `aborted_after_dispatch` 并写审计；
-  迟到的 `tool-response` → `409 run_terminal`。
 
 ## 3. 工具回路协议
 
@@ -155,15 +137,15 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 | `event:` | 载荷要点 |
 |---|---|
 | `session.accepted` | 建 session / 追加消息入队完成 |
-| `response.started` | worker 领取成功 |
+| `turn.started` | worker 领取成功 |
 | `text.delta` | 文本增量 |
 | `reasoning.delta` | 推理增量（可关） |
 | `tool.call` | `tool_call_id`、`name`、`input`、`timeout_ms` |
 | `tool.result` | `tool_call_id`、`ok`、摘要 |
 | `tool.call.expired` | 等待超时 |
 | `usage` | 按本次执行累计 |
-| `response.state` | 状态迁移 |
-| `response.completed` / `response.failed` / `response.aborted` | 终局 |
+| `turn.state` | 状态迁移 |
+| `turn.completed` / `turn.failed` / `turn.aborted` | 终局 |
 | `stream.error` | 建流后的错误，随后关闭 |
 | `stream.reset` | 游标过期，附当前快照引用 |
 | `stream.superseded` | 活动资格被新连接取代；本连接降为只读观察者 |
@@ -187,7 +169,7 @@ POST /v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}
 { "ok": false, "error": { "code": "tool_unavailable", "message": "…", "retryable": false } }
 ```
 
-**幂等键 `(run_id, tool_call_id)`**：
+**幂等键 `(run_id, tool_call_id)`**（`tool_call_id` 由平台生成，见下）：
 
 | 当前状态 | 行为 |
 |---|---|
@@ -199,11 +181,11 @@ POST /v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}
 | 同 `tool_call_id` 并发两个不同 payload | 条件更新决胜负（见下），后到者 `409 conflict` |
 
 **`tool_call_id` 的定义**：它就是 `tool_calls.id`（平台生成的 `tcl_…`），不是引擎的 tool_use id。
-引擎那个 id 单独存 `engine_tool_id` 列，唯一键是 `(run_id, engine_tool_id)`。
+引擎那个 id 单独存 `tool_use_id` 列。**唯一键是 `(run_id, round, tool_use_id)`**——引擎代码明写 provider 的 `tool_use.id` 不保证在同一 run 内唯一（issue #284），单靠 `(run_id, tool_use_id)` 会撞；`round` 由引擎经 `executeTool` 的 `context.round` 提供。
 SSE 的 `tool.call` 发的是 `tool_call_id`；调用方只看到这一个，不需要知道引擎 id。
 
-**resume 重放时必须复用同一个 `tool_call_id`。** 引擎重放同一个 `engine_tool_id` 时，
-平台**不得**新插一行、**不得**新生成 `tool_call_id`——按 `(run_id, engine_tool_id)` 命中已有行
+**resume 重放时必须复用同一个 `tool_call_id`。** 引擎重放同一个 `tool_use_id`（同一 `round`）时，
+平台**不得**新插一行、**不得**新生成 `tool_call_id`——按 `(run_id, round, tool_use_id)` 命中已有行
 并复用它的 `id`。否则调用方拿不到稳定标识，就无法用它做业务侧幂等。
 
 **`paused` 后允许补交。** `expired` 不是终态：若 这一次回答仍处于 `paused`，同一 `tool_call_id` 的
@@ -269,7 +251,7 @@ run 已终态则仍 `409 run_terminal`。
 
 ### 活动 SSE 的转移
 
-「只有一条活动连接收 `tool.call`」靠 `(session_id, connection_epoch)` 实现：平台每次发放活动
+「只有一条活动连接收 `tool.call`」靠 `(run_id, connection_epoch)` 实现：平台每次发放活动
 资格时把 epoch 加一。旧连接收到 `stream.superseded` 后降为**只读观察者**（不再收新 `tool.call`，
 仍可收已发生事件），并在 30s 内关闭。
 
@@ -311,74 +293,95 @@ run 已终态则仍 `409 run_terminal`。
 1. 事务把凭证标 `revoked` 并写审计。
 2. 查出该凭证绑定的非终态 session，写 `abort_requested`。
 3. 唤醒 worker；worker 在每轮与工具派发前检查凭证状态。
-4. 已开 SSE 收到 `response.aborted` 后关闭；失联 worker 由 reaper 终结。
+4. 已开 SSE 收到 `turn.aborted` 后关闭；失联 worker 由 reaper 终结。
 5. 撤销后的 `tool-response` → `401`。
 
 ## 5. 数据模型
 
-所有实体以单一字符串主键存储，DDL 用 `VARCHAR(32)`；禁止自增主键加业务串。
-时间字段由应用写 UTC，DDL 不写 `DEFAULT CURRENT_TIMESTAMP`。
-ID 生成与单调性按全局 ID 约定（参考实现与单测判据见该约定的权威文档）。
+**平台就是 `TranscriptStore` 的实现方，所以引擎的五张表就是平台的表。**
+引擎的语义原样使用，平台**不重新定义、不另存一份**。
 
-**10 张表**：
+### 引擎的五张表（平台实现，语义照引擎）
 
-| 表 | 字段 |
+| 表 | 一行是什么 | 关键列（以引擎形状为准） |
+|---|---|---|
+| `runs` | **一段会话**（`run_id` 跨所有消息不变） | `termination_reason` / `termination_detail` / `termination_error_code` / `verification_status` / `verification_reason` / `board` / `created_at` / `updated_at` |
+| `rounds` | **一次模型往返** | `round_no`（0 是 seed）/ `provider_stop_reason` / `usage` / `closed_at` |
+| `messages` | **一条消息** | `round_no` / `msg_seq` / `caller`（user/assistant/tool/judge/engine）/ `content` / `created_at` |
+| `folds` | **一次折叠** | `seq` / `cut_round` / `cut_msg_seq` / `title` / `description` / `tokens_before` / `tokens_after` |
+| `notes` | **一条小抄** | `key` / `title` / `content` / `state` / `created_at` / `updated_at` |
+
+主键：`runs(run_id)`、`rounds(run_id, round_no)`、`messages(run_id, round_no, msg_seq)`、
+`folds(run_id, seq)`、`notes(run_id, key)`。**顺序靠自然键**，不用全局序号。
+
+### 平台在 `runs` 行上加的列（仍是一行，不是第二套）
+
+| 列 | 用途 |
 |---|---|
-| `users` | id、email、status、created_at、updated_at |
-| `agents` | id、owner_id、name、model、system_prompt、endpoint_slug、credential_hash、ip_allowlist_json、budget_usd、budget_period、gateway_key_ref、status、created_at、updated_at |
-| `sessions` | id、agent_id、owner_id、agent_snapshot_json、state、current_run_id、created_at、updated_at |
-| `runs` | id、session_id、seq、state、tools_snapshot_json、engine_state_json、token_count、attempt、worker_id、heartbeat_at、started_at、ended_at、created_at |
-| `session_messages` | id、session_id、run_id、seq、role、body_ref、created_at |
-| `transcript_entries` | id、session_id、run_id、seq、payload_json、created_at |
-| `session_events` | id、session_id、run_id、seq、event、payload_json、created_at |
-| `tool_calls` | id、run_id、session_id、engine_tool_id、name、input_ref、state、result_ref、result_bytes、error_code、created_at、settled_at、recovered_at |
-| `idempotency_records` | id、owner_id、method、route、key、payload_hash、status_code、response_json、created_at、expires_at |
-| `audit_records` | id、actor_id、owner_id、agent_id、session_id、run_id、tool_call_id、action、request_id、ip、bytes、truncated、duration_ms、outcome、error_code、created_at |
+| `agent_id` / `owner_id` | 归属（平台的概念，引擎不关心） |
+| `agent_snapshot_json` | 建会话时的场景快照（审计要能回答"当时用的是哪版 prompt"） |
+| `parked_reason` | `NULL` = 没停着；见 §2 |
+| `attempt` | reaper 重试次数，上限 3 |
+| `worker_id` / `heartbeat_at` | 单实例下 worker 标识；reaper 判死用 |
+| `tools_snapshot_json` | **当前这次调用**的 tools 快照，覆盖写（resume 只关心当前这次） |
+
+### 平台独有的表（引擎明确不做）
+
+| 表 | 一行是什么 |
+|---|---|
+| `users` | 账号 |
+| `agents` | 场景（模型 / prompt / 端点 / 凭证 / 额度 / ip_allowlist） |
+| `tool_calls` | **一次工具回调**：`run_id` / `round` / `tool_use_id` / `tool_call_id` / `state` / `result_ref` / `result_bytes` / `error_code` / `settled_at` / `recovered_at` |
+| `session_events` | **SSE 事件账本**（引擎不做事件历史）：`run_id` / `seq` / `event` / `payload_json` |
+| `idempotency_records` | API 幂等：`owner_id` / `method` / `route` / `key` / `payload_hash` / `response_json` / `expires_at` |
+| `audit_records` | 审计 |
 
 状态取值：`users` = active/disabled；`agents` = active/disabled；
-`sessions` 与 `runs` 用 §2 的七态；`tool_calls` = pending/completed/expired/failed/
-aborted_after_dispatch；`idempotency_records` = in_progress/completed/failed。
+`tool_calls` = pending/completed/expired/failed/aborted_after_dispatch；
+`idempotency_records` = in_progress/completed/failed。
+`runs` / `rounds` **没有 status**——收口看 `termination_reason` / `closed_at`。
 
 ### `store` 实现要求
 
-引擎只强制两个方法：`appendRound`、`load`。但**本平台承诺崩溃中途恢复**，所以必须额外实现
-引擎的可选 run-state 能力：`saveRunState`、`loadRunState`、`markRunState`。缺这三个，引擎只能
-恢复 transcript、回不到崩溃点——「reaper + resume 不丢数据」就不成立。
-
-映射：`runs.engine_state_json` 承载 `saveRunState` 的结构化快照（有序列化上限，超限要截断并标
-`truncated`），`runs.state` 承载 `markRunState` 的终态，`loadRunState` 从这两列重建。
+引擎强制 `appendRound` + `load`；本平台承诺崩溃中途恢复，所以必须额外实现
+`saveRunState` / `loadRunState` / `markRunState`，以及 `appendFold` / `loadFolds`
+（缺折叠通道引擎会记 `store_folds_channel_absent` 降级，长会话压不下去）。
 开启 `partialPersistence` 时另需 `appendRecoveryRow` / `listRecoveryRows`。
 
-### 唯一约束与索引（**每个被索引的列都必须出现在上表字段里**）
+**历史不由平台组装**：引擎按 `run_id` 从这五张表读、按确定性算法渲染。
+平台**不再传 `initialMessages`**（过渡期见 `DESIGN.md` §9）。
+
+### 唯一约束与索引
 
 - `users(email)` 唯一。
 - `agents(owner_id, status)`；`agents(endpoint_slug)` 唯一；`agents(credential_hash)` 唯一。
-- `sessions(agent_id, created_at, id)`；`sessions(owner_id, created_at, id)`；`sessions(state)`。
-- `runs(session_id, seq)` 唯一；`runs(state, heartbeat_at)`（reaper 判死扫描）；
-  `runs(state)`。
-- `session_messages(session_id, seq)` 唯一；`session_messages(run_id)`。
-- `transcript_entries(session_id, seq)` 唯一；`transcript_entries(run_id, seq)`。
-- `session_events(session_id, seq)` 唯一（`seq` 即 SSE 游标）。
-- `tool_calls(run_id, engine_tool_id)` 唯一；`tool_calls(session_id, state)`。
+- `runs(agent_id, created_at)`；`runs(parked_reason)`；`runs(heartbeat_at)`（reaper 判死扫描）。
+- `rounds(run_id, round_no)` 唯一；`rounds(closed_at)`。
+- `messages(run_id, round_no, msg_seq)` 唯一。
+- `folds(run_id, seq)` 唯一。
+- `notes(run_id, key)` 唯一；`notes(run_id, state, updated_at)`。
+- `tool_calls(run_id, round, tool_use_id)` 唯一；`tool_calls(run_id, state)`。
+- `session_events(run_id, seq)` 唯一（`seq` 即 SSE 游标）。
 - `idempotency_records(owner_id, method, route, key)` 唯一；`idempotency_records(expires_at)`。
-- `audit_records(owner_id, created_at)`；`audit_records(session_id, created_at)`；
-  `audit_records(request_id)`。
+- `audit_records(owner_id, created_at)`；`audit_records(run_id, created_at)`；`audit_records(request_id)`。
 
-所有表的主键与外键都是 `VARCHAR(32)`。`seq` 是会话内序号，不作主键。
+所有主键与外键都是 `VARCHAR(32)`（引擎的 `run_id` / 消息序号按引擎形状）。
 
-**与模型网关的库关系**：同实例、**不同 database、不同角色**。本节的 10 张表全部属于平台库；
-网关的 key、花费、团队表不属于本平台，**不得**在平台迁移里引用、外连或 JOIN。
-需要额度/花费时读网关的管理 API，不读它的表。详见 `DESIGN.md` §7。
+**与模型网关的库关系**：同实例、**不同 database、不同角色**。本节的表全部属于平台库；
+网关的 key、花费、团队表不属于本平台，不得在平台迁移里引用、外连或 JOIN。
+需要额度/花费时读网关的管理 API。详见 `DESIGN.md` §7。
+
 
 ### ID 前缀登记
 
 | 实体 | 前缀 | 实体 | 前缀 |
 |---|---|---|---|
 | users | `usr` | agents | `agt` |
-| sessions | `ses` | runs | `run` |
-| session_messages | `msg` | transcript_entries | `trn` |
-| session_events | `evt` | tool_calls | `tcl` |
-| idempotency_records | `idem` | audit_records | `aud` |
+| runs（会话） | `run` | tool_calls | `tcl` |
+| session_events | `evt` | idempotency_records | `idem` |
+| audit_records | `aud` | | |
+
+引擎的 `rounds` / `messages` / `folds` / `notes` 不自带 ID（用自然键），不需要前缀。
 
 新增实体前先在本表登记。
 
@@ -399,7 +402,7 @@ aborted_after_dispatch；`idempotency_records` = in_progress/completed/failed。
 ### 审计字段
 
 每条审计包含：谁发起（`actor_id`）、以谁的身份（`owner_id`）、哪个场景/会话/这一次回答/工具
-（`agent_id` / `session_id` / `run_id` / `tool_call_id`）、动作、请求/结果字节数、
+（`agent_id` / `run_id` / `round` / `tool_call_id`）、动作、请求/结果字节数、
 是否截断、耗时、结局、错误码、`request_id`、来源 IP、`created_at`。
 敏感正文只存受控引用或 hash。
 

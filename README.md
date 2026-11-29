@@ -13,7 +13,7 @@
 
 ```
 业务后端 ──POST /sessions────────────▶ 平台
-        ◀──SSE /sessions/{id}/events──  （text.delta / tool.call / response.completed …）
+        ◀──SSE /sessions/{id}/events──  （text.delta / tool.call / turn.completed …）
         ──POST /tool-response/{call_id}▶  （执行完的工具结果）
 ```
 

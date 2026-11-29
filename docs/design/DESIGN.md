@@ -3,11 +3,11 @@
 > 定位的权威表述在仓库根 `README.md`，本文不复述，只写边界与机制。
 
 > **用词**：`session` = **一次对话**，这是本文唯一的对外概念。调用方只知道 session。
-> 平台每收到一条用户消息，就向引擎发起**一次执行**；这一次执行对外叫「一次回答」（`response`），
-> 事件里用 `response.*`，数据库里落在 `runs` 表、标识是 `run_id`（仅供排障与审计）。
-> 引擎内部把一次模型往返叫 `round`，比一次执行更细。
+> 平台每收到一条用户消息，就向引擎发起**一次 `runToolLoop` 调用**；这一次调用**不是实体**，
+> 引擎只是往同一个 `run_id`（会话）里追加轮次。事件用 `turn.*` 表示"这一次调用结束了"。
+> 引擎把一次模型往返叫 `round`，比一次调用更细。
 > ⚠ 引擎（erix-agent）的 `session` **不是本文的 session**：它的 `session.id` 就是 `runId`，
-> 引擎里没有「多轮对话」这个概念。
+> 而 `runId` = **一段会话**，跨所有消息不变。
 
 ## 1. 目标与非目标
 
@@ -60,42 +60,50 @@
 引擎是库：`runToolLoop` 一个函数，宿主注入 `executeTool`、`store`、`provider`、`modelConfig`。
 队列、调度、重试、reaper、超时、安全策略**全部归本平台**——这是引擎明文推给宿主的边界。
 
-## 4. session 与一次回答
+## 4. 会话、轮与执行
 
-**session 永不过期，不做归档。** 平台视角里「活跃」与「历史」没有区别：所有读写都带
-`session_id`，列表按 `created_at` 倒序分页即可。归档是调用方自己的事。
+**三层，全部来自引擎，平台不另造：**
 
-| 概念 | 生命周期 | 存什么 |
+| 层 | 一行是什么 | 谁定义 |
 |---|---|---|
-| **agent（场景）** | 长期 | name、model、system_prompt、endpoint、credential、ip_allowlist |
-| **session** | 永久 | 归属 agent、**创建时的 agent 快照**、消息序列、指向本次执行的内部字段 |
-| **一次回答（`response`）** | 短命（一条用户消息到答完） | 引擎状态、用量、**本次的 tools 快照**、终局；内部记在 `runs` 表 |
+| **会话** | 引擎的 `runs` 一行，`run_id` 跨所有消息不变 | 引擎 |
+| **轮（`round`）** | **一次模型往返**（`rounds` 一行，`round_no` 从 0 起） | 引擎 |
+| **消息** | `messages` 一行，挂在轮下，按 `msg_seq` 排 | 引擎 |
+
+**「一次回答」不是实体。** 一条用户消息到最终文本，通常是**多个轮**：
+
+```
+round 0: 模型返回 text + tool_use      ← provider_stop_reason = tool_use
+round 1: 工具结果喂回去 → 最终文本       ← provider_stop_reason = end_turn
+```
+
+引擎明确说「一次 `runToolLoop` 调用不是实体」，所以平台不为它建表。平台只在 `runs` 行上留一个
+**当前调用槽位**（`tools_snapshot_json`、`attempt`），覆盖写——resume 只关心当前这次。
 
 **三条固定规则**：
 
-1. `system_prompt` 属于 agent；session 创建时**快照**一份 agent 配置（为了 audit——
-   三个月后要能回答「这个 session 当时用的是哪版 prompt」）。改 agent 只影响新 session。
-2. `tools` 属于**一次回答**，由调用方在每次发消息时给。一次回答内工具集不变，下一次可以变。
-   不冻结、不做版本、不做 hash 校验——工具变了就是下一次的事。
-3. **新消息 = 隐式打断上一次回答**（见 §6）。
+1. `system_prompt` 属于 agent；会话创建时把 agent 配置**快照**进 `runs.agent_snapshot_json`
+   （审计要能回答"当时用的是哪版 prompt"）。改 agent 只影响新会话。
+2. `tools` 属于**这一次调用**，由调用方每次发消息时给，覆盖写进 `runs.tools_snapshot_json`。
+   不冻结、不做版本、不做 hash 校验。
+3. **新消息 = 追加轮次，不是新建会话**；若上一次调用还没结束，先隐式 abort 它（见 §6）。
 
-为什么 prompt 冻结而 tools 不冻结：prompt 变了等于换了一个会话（历史语义断裂）；
-工具变了只是能力伸缩，历史仍然有效。
+**历史不由平台组装。** 引擎按 `run_id` 从五张表读，按确定性算法渲染上下文。
+平台**不传 `initialMessages`**——那是过渡期的旧路径（见 §9 的过渡说明）。
 
-**resume 用原那次执行的 tools 快照**，不取当前值，否则重放不一致。
-
-**`store` 的必需面**：引擎只强制 `appendRound` + `load`；本平台承诺崩溃中途恢复，所以必须额外
-实现引擎的可选 run-state 能力 `saveRunState` / `loadRunState` / `markRunState`。
-缺这三个，恢复只能回到 transcript、回不到崩溃点——「不丢数据」就不成立。
+**`store` 的必需面**：引擎强制 `appendRound` + `load`；平台必须额外实现
+`saveRunState` / `loadRunState` / `markRunState`（否则崩溃回不到崩溃点）与
+`appendFold` / `loadFolds`（否则折叠通道缺失、长会话压不下去）。
 
 **模型元数据必须喂给引擎（漏了不报错，只会静默不压缩）。** 引擎推导折叠预算需要
 `contextWindowTokens` 与 `maxOutputTokens` **两个同时可得**；缺一个就推不出预算，
-只能发出 `model_metadata_missing` 并把本次执行的压缩与输出预算**禁用**。所以平台启动一次执行时
-必须从模型网关取这两个值嗂进去。失败模式是静默的——跑到上下文超限才发现。
+只能发出 `model_metadata_missing` 并把本次的压缩与输出预算**禁用**。
+失败模式是静默的——跑到上下文超限才发现。
 
-**保留期**：事实级事件（`tool.call` / `tool.result` / `response.*` / 状态迁移）**永久保留**
-（企业审计要求 10 年）；流式碎片（`text.delta` / `reasoning.delta`）**只保留 24 小时**，
-够断线续读即可。分档照引擎的 event-tiers（fact / stream / derived），不自己发明。
+**保留期**：引擎的五张表按审计要求长期保留（企业审计 10 年）；
+`session_events` 里的事实事件（`tool.call` / `turn.*` / 状态迁移）同样长期保留，
+但流式碎片（`text.delta` / `reasoning.delta`）**只保留 24 小时**，够断线续读即可。
+
 
 ## 5. 工具回路
 
@@ -105,43 +113,48 @@
 2. 平台把 `tool.call`（含 `tool_call_id` / `name` / `input`）**推在调用方那条 SSE 上**
 3. 平台侧 `executeTool` 挂起，等两件事之一：POST 到达，或超时
 4. 调用方执行完 → `POST /v1/a/{agent_id}/sessions/{id}/tool-response/{tool_call_id}`
-5. 平台按 `(run_id, tool_call_id)` 幂等入账 → resolve → 引擎继续 → 新事件继续推同一条 SSE
+5. 平台按 `(run_id, round, tool_use_id)` 认账、按 `tool_call_id` 幂等入账 → resolve → 引擎继续 → 新事件继续推同一条 SSE
 
 **四条规则**：
 
 - **幂等键是 `(run_id, tool_call_id)`**。已 `completed` → 返回原结果、不重复触发；
-  `pending` → 接受并触发；不存在 → 404；这一次回答已终局 → 409。**不需要 lease / epoch / fencing。**
+  `pending` → 接受并触发；不存在 → 404；`termination_reason` 非空 → 409。**不需要 lease / epoch / fencing。**
 - **`tool.call` 是指令，不是广播**：一个 session 同时只有**一条活动 SSE** 接收 `tool.call`；
   其余连接是只读观察者（只收 `text.delta` / `usage` 等，不收 `tool.call`）。
   不写这条，两个浏览器 tab 就是两次副作用。
 - **等待上限必须平台给**（引擎不管）：默认 30s，工具 schema 可声明 `timeoutMs` 覆盖，
   平台取 `min(声明值, 硬上限)`。**不让模型在调用时填超时。** 到点 → `tool_call` 记 `expired`
-  → 进 `paused`，推 `tool.call.expired`。
-- **崩溃恢复用引擎的重放策略**：工具定义上写 `replay: "safe" | "unsafe"`，**省略即 `unsafe`**；
-  引擎的 `replayPolicy` 默认就是 `per-tool-declaration`，显式写一遍是为了不被将来的默认值变化带走。
-  配置位置是 `config.run.replayPolicy`——**顶层拼法会被引擎的名称门禁拒绝**。
-  `unsafe` 的工具在 resume 时**不重跑**：模型收到的是 `is_error: true` 的 `tool_result` 正文
-  （“was interrupted before it could run / 不要盲目重发”），**不是**某个结构化字段；
-  `erix.executionStatus: "interrupted"` 是引擎内部事实（`onWire: false`），模型看不到。
+  → `runs.parked_reason = tool_timeout`（不是七态状态机），推 `tool.call.expired`。
+- **崩溃恢复不猜状态**：引擎的形状是「未结清的工具调用恢复时**不自动重跑**，只补一条
+  `is_error: true` 的"状态未知"桩，判断交给模型」。模型收到的是正文，不是结构化字段
+  （`erix.executionStatus` 是 `onWire: false` 的引擎内部事实，模型看不到）。
+  ⚠ **0.34.0 仍是旧行为**（`replayPolicy` + 工具声明 `replay: safe|unsafe`，配置位置
+  `config.run.*`）。这条以引擎目标态为准；平台**不实现第二套策略**，落地时跟随引擎。
 
 ## 6. 并发与生命周期
 
 **同进程 async，不起子进程、不起容器。** `runToolLoop` 就是一次 `await`：等网络时让出事件循环，
-45 个并发执行的 CPU 占用接近 0。
+45 个并发调用的 CPU 占用接近 0。
 
-- **并发执行数上界 = 平台并发配额**，与 session 数无关。一个人走了、他那次执行还挂着，
-  他回来发新消息 → 新的一次执行起来 → 短暂并存。
-- **新消息到达时，上一次回答若未终局 → 隐式 `abort` 它**，然后起新的一次执行。
-  不排队、不拒绝（排队会让用户干等一个可能永不返回的工具）。
-- **abort 时若有已派发的工具调用** → `tool_calls` 记 `aborted_after_dispatch` 并写审计：
-  外部副作用**可能已发生**，结果被丢弃。迟到的 POST → 409。不写这条，打断一次就账实不符。
-- **新的执行必须等旧的完全不再写 `store` 之后才启动**，否则两次执行会并发写同一份 transcript。
-- **`paused` 不自动恢复**（否则循环），不占内存、不占 worker，只占数据库行。
-  由 `POST .../resume` 或调用方放弃后自然留在历史里。
+**并发上限 = 平台并发配额**，与会话数无关。
+
+**新消息 = 往同一个会话追加轮次**（`run_id` 不变）。若上一次调用还没结束，先隐式 `abort` 它，
+再追加新消息。不排队、不拒绝（排队会让用户干等一个可能永不返回的工具）。
+
+**abort 时若有已派发的工具调用** → `tool_calls` 记 `aborted_after_dispatch` 并写审计：
+外部副作用**可能已发生**，结果被丢弃。迟到的 POST → 409。不写这条，打断一次就账实不符。
+
+**新的调用必须等旧的完全不再写 `store` 之后才启动**，否则两次调用会并发写同一本账。
+
+**停着等外部条件的（`parked_reason` 非空）不自动恢复**，不占内存、不占 worker，只占数据库行。
+由 `POST .../resume` 或调用方放弃后自然留在历史里。
+
+**平台不维护七态状态机**：`queued` / `running` / `waiting_tool` 是内存态，进程没了就没有意义；
+落库的只有 `termination_reason`（引擎）+ `parked_reason`（平台一列）。见 `CONTRACT.md` §2。
 
 **真正会卡住全站的不是 await，是同步代码**：大 transcript 的 `JSON.parse/stringify`、
 token 估算、大字符串拼接。判据是「单次事件循环 tick 的同步工作量」，不是「有多少个 await」。
-请求路径上不许整本序列化 transcript。
+
 
 ## 7. 部署形态
 
@@ -174,12 +187,12 @@ token 估算、大字符串拼接。判据是「单次事件循环 tick 的同�
   fake provider 跑两轮；杀掉 worker 后原 `run_id` resume；同 `message_id` 只出现一次。
 - **工具回路**：`node --test test/tool-roundtrip.test.js` —— `tool.call` 推到 SSE；
   POST 结果后引擎继续；同 `tool_call_id` 二次 POST 返回原结果且不重复触发；
-  超时后进 `paused` 且推 `tool.call.expired`。
+  超时后 `runs.parked_reason = tool_timeout` 且推 `tool.call.expired`。
 - **流式与续读**：`node --test test/stream-resume.test.js` —— 首条 `text.delta` 的时间戳
   明显早于本次回答终局（否则就是被整块缓冲了）；拔客户端后按 `Last-Event-ID` 重连，
   缺失帧全补且 `seq` 无空洞。
 - **隐式打断**：`node --test test/implicit-abort.test.js` —— 工具等待期间发新消息，
-  上一次回答进 `aborted`、`tool_calls` 记 `aborted_after_dispatch`、迟到 POST 得 409。
+  引擎 `termination_reason = aborted`、`tool_calls` 记 `aborted_after_dispatch`、迟到 POST 得 409。
 - **重放策略**：`node --test test/replay-policy.test.js` —— 未声明 `replay` 的工具在
   resume 时**不被重跑**（断言引擎没有再次调用 `executeTool`），模型收到的是
   `is_error: true` 的 `tool_result` 正文。**不要断言 `executionStatus` 字段**：它 `onWire: false`，模型看不到。
@@ -200,18 +213,18 @@ token 估算、大字符串拼接。判据是「单次事件循环 tick 的同�
 | 故障 | 重试 | 由谁 | 说明 |
 |---|---|---|---|
 | 模型 provider 超时 / 5xx | 是 | **引擎** | 引擎自带 `config.timing.retry`，平台不包第二层 |
-| 工具等待超时 | **否** | — | 重试等于重复副作用。进 `paused`，等补交或放弃 |
+| 工具等待超时 | **否** | — | 重试等于重复副作用。`parked_reason = tool_timeout`，等补交或放弃 |
 | worker 崩溃（心跳丢失） | 是 | 平台 reaper | 用**同一 `runId`** resume |
 | 数据库瞬时错误（死锁 / 连接断） | 是 | 平台 | 指数退避 + jitter |
 | 契约错误（4xx、schema 不合法） | **否** | — | 直接 `failed`，重试只是浪费 |
-| 额度耗尽 | 否 | — | `paused`，等充值 |
+| 额度耗尽 | 否 | — | `parked_reason = quota_exhausted`，等充值 |
 | SSE 推送失败 | 否 | — | 靠 `Last-Event-ID` 重连补，服务端不重推 |
 
 ### reaper 重试算法
 
 - `runs.attempt` 每次 resume 加一，上限 **3**；到顶 → `failed`，`error_code = retry_exhausted`，写审计。
 - 退避 1s → 2s → 4s，加 ±20% jitter（避免多个执行同时被拉起撞在一起）。
-- 重试期间状态仍为 `running`，对客户端不可见；只有进 `paused` / `failed` 才推事件。
+- 重试期间对客户端不可见；只有落终局或 `parked_reason` 非空才推事件。
 - **重试是安全的，前提是 resume 时 unsafe 工具不重跑**（引擎 `replayPolicy: per-tool-declaration`
   的保证）。这条前提不成立，整套重试策略就不成立。
 
@@ -219,8 +232,8 @@ token 估算、大字符串拼接。判据是「单次事件循环 tick 的同�
 
 | 事件 | 阈值 | 为什么 |
 |---|---|---|
-| `response.failed` 速率 | > N/分钟 | 模型或工具批量挂 |
-| `paused` 堆积 | > N 个且 > 1 小时 | 调用方不回话，或额度耗尽 |
+| `turn.failed` 速率 | > N/分钟 | 模型或工具批量挂 |
+| `parked_reason` 非空的会话堆积 | > N 个且 > 1 小时 | 调用方不回话，或额度耗尽 |
 | reaper 连续回收 | > N 个/分钟 | worker 在反复崩，不是偶发 |
 | `model_metadata_missing` | **出现即报** | 压缩被静默关闭，跑到超窗才发现 |
 | 网关 `quota_exceeded` 连续 | > N 次 | 额度配置错了 |

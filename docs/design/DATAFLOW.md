@@ -17,8 +17,8 @@ flowchart TB
     ADM["管理面<br/>建场景 · 轮换凭证 · 看历史"]
     API["场景面 API<br/>/v1/a/{agent}/sessions…"]
     IDM[("idempotency_records<br/>owner+method+route+key 唯一")]
-    SES[("sessions · runs · session_messages<br/>session_events · transcript_entries")]
-    TCL[("tool_calls<br/>(run_id, engine_tool_id) 唯一")]
+    SES[("引擎五表（平台实现）<br/>runs·rounds·messages·folds·notes")]
+    TCL[("tool_calls<br/>(run_id, round, tool_use_id) 唯一")]
     AUD[("audit_records")]
     WRK["worker：领取一次执行并跑"]
     ERX["引擎 runToolLoop<br/>tools 来自本次声明"]
@@ -38,13 +38,13 @@ flowchart TB
   BE ==>|"POST /tool-response/{call_id}（上行）"| API
   ADM -.->|"建场景 · 凭证 · 额度"| API
   API --> IDM
-  API ==>|"同事务：消息 + 幂等 + 入队"| SES
+  API ==>|"同事务：幂等 + 入队"| SES
   SES --> WRK
-  WRK ==>|"每次执行注入 tools 快照"| ERX
+  WRK ==>|"每次调用注入 tools 快照"| ERX
   ERX ==>|工具调用| EXE
   EXE ==>|写 pending 行| TCL
   EXE ==>|推 tool.call| SSE
-  EXE -.超时.->|记 expired → paused| SES
+  EXE -.超时.->|"记 expired · parked_reason"| SES
   TCL ==>|结果入账 · 引擎继续| ERX
   ERX ==>|"onDelta · onToolCall · onRound · onUsage"| SSE
   ERX <-->|模型调用| LLM
@@ -67,8 +67,8 @@ sequenceDiagram
   participant L as tool_calls 账本
   participant S as SSE 出口
   participant B as 调用方后端
-  E->>X: 工具调用（engine_tool_id, name, input）
-  X->>L: 插 pending（唯一键 run_id + engine_tool_id）
+  E->>X: 工具调用（tool_use_id, round, name, input）
+  X->>L: 插 pending（唯一键 run_id + round + tool_use_id）
   X->>S: 推 tool.call（含 tool_call_id 与 timeout_ms）
   S-->>B: SSE 帧
   Note over X: 挂起：Promise.race(结果, 超时)
@@ -80,7 +80,7 @@ sequenceDiagram
   else 等待超时
     X->>L: pending → expired
     X->>S: 推 tool.call.expired
-    Note over E: 进 paused，释放 worker
+    Note over E: parked_reason=tool_timeout，释放 worker
   else 引擎被 abort（新消息隐式打断）
     X->>L: 记 aborted_after_dispatch + 审计
     B->>X: 迟到的 POST
