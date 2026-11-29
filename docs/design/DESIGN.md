@@ -82,10 +82,11 @@ round 1: 工具结果喂回去 → 最终文本       ← provider_stop_reason =
 
 **三条固定规则**：
 
-1. `system_prompt` 属于 agent；会话创建时把 agent 配置**快照**进 `runs.agent_snapshot_json`
-   （审计要能回答"当时用的是哪版 prompt"）。改 agent 只影响新会话。
+1. `system_prompt` 属于 agent，**改了就立刻生效**（含存量会话，不冻结、不拍快照）。
+   审计要能回答"当时用的是哪版"，靠 `runs.agent_prompt_hash` 留痕，不靠快照。
 2. `tools` 属于**这一次调用**，由调用方每次发消息时给，覆盖写进 `runs.tools_snapshot_json`。
-   不冻结、不做版本、不做 hash 校验。
+   不冻结、不做版本、不做 hash 校验。**resume 也用新工具**（请求体带 `tools`）；
+   只有 reaper 自动恢复（没有调用方在场）才用最后一次快照。
 3. **新消息 = 追加轮次，不是新建会话**；若上一次调用还没结束，先隐式 abort 它（见 §6）。
 
 **历史不由平台组装。** 引擎按 `run_id` 从五张表读，按确定性算法渲染上下文。

@@ -10,9 +10,14 @@
 - **管理面**：平台登录会话（cookie + CSRF 防护）。建场景、轮换凭证、看历史。
 - **场景凭证**（长期，`Authorization: Bearer <credential>`）：绑定**一个 agent**。
   只用于「动作类」请求——建 session、追加消息、abort、resume。服务端校验凭证 ↔ `agent_id` 一致。
-- **会话票据**（短期，建 session 时返回）：绑定**一个 session**，分钟级有效。
+- **会话票据**（短期）：绑定**一个 session**，分钟级有效。
   只用于「流与回传」——`GET /events`、`POST /tool-response/{tool_call_id}`。
   `EventSource` 不能带自定义 header，所以票据允许放 query（`?token=`）。
+
+  **没有续票端点。票据过期就是失败**（`401 unauthorized`），调用方自己再取一张。
+  取的地方是**每个动作类请求的响应**：建 session、追加消息、abort、resume 成功时都回一张
+  新票据（覆盖旧的）。所以只要调用方还在说话，手里总有新鲜票据；停了 8 小时，发一条消息
+  就又拿到一张，然后再开 SSE。
 
 为什么分两档：场景凭证泄漏 = 该场景下所有 session 都能被读写；会话票据泄漏只影响一个 session，
 且几分钟后失效。**工具结果回传是写入语义，所以用短票据，不用长期凭证。**
@@ -34,7 +39,7 @@
 | 场景凭证 | GET | `/v1/a/{agent_id}/sessions/{sid}` | 读 session、本次回答与终局摘要 |
 | 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/messages` | 追加一条用户消息并起新的一次执行 |
 | 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/abort` | 中止当前这一次回答 |
-| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复 `paused` 的那次执行 |
+| 场景凭证 | POST | `/v1/a/{agent_id}/sessions/{sid}/resume` | 恢复停着的会话；请求体带 `tools`（用新工具，不取旧快照） |
 | 会话票据 | GET | `/v1/a/{agent_id}/sessions/{sid}/events` | **SSE**，支持游标续读 |
 | 会话票据 | POST | `/v1/a/{agent_id}/sessions/{sid}/tool-response/{tool_call_id}` | 交回工具执行结果 |
 | 无 | GET | `/healthz` | 存活探针（不鉴权，只回进程状态） |
@@ -62,7 +67,7 @@ POST /v1/a/{agent_id}/sessions
 ```json
 POST /v1/a/{agent_id}/sessions/{sid}/messages
 { "text": "…", "tools": [ /* 本次的工具定义，必传 */ ], "message_id": "调用方稳定 ID" }
-→ 202 { "message_id", "state" }
+→ 202 { "message_id", "state", "session_token", "token_expires_at" }
 ```
 
 - `tools` **每次必传**。它不是"增量对话"的一部分，是这一次回答的能力声明；不传就没法确定工具面。
@@ -116,6 +121,9 @@ POST /v1/a/{agent_id}/sessions/{sid}/messages
 
 **终局只看引擎**：`termination_reason` 有值即为终局，平台按 `termination_detail` /
 `termination_error_code` 分流，不自己判。
+
+**会话终局后再追加消息，由引擎把 `termination_reason` 清回 `NULL`**——这是引擎的职责，
+平台不代劳（平台去写引擎的列会跟引擎的状态机打架）。⚠ 这是对引擎的要求，0.34.0 未验证已实现。
 
 | 引擎的 `termination_reason` | 平台怎么呈现 |
 |---|---|
@@ -317,16 +325,19 @@ run 已终态则仍 `409 run_terminal`。
 ⚠ 上表只列**被平台读**的列，完整列集以引擎形状文档为准；索引里用到的其余列只有两类：
 上面这行的主键列，与下一张表里平台在 `runs` 行上加的列。
 
+**引擎与平台同库同表**：引擎的五张表就建在平台的库里，平台在自己的 `runs` 行上加列
+（不是另建一张表、不是另一个库）。所以下面这些列可以直接加。
+
 ### 平台在 `runs` 行上加的列（仍是一行，不是第二套）
 
 | 列 | 用途 |
 |---|---|
 | `agent_id` / `owner_id` | 归属（平台的概念，引擎不关心） |
-| `agent_snapshot_json` | 建会话时的场景快照（审计要能回答"当时用的是哪版 prompt"） |
+| `agent_prompt_hash` | 本次调用用的 system_prompt 的 hash（agent 改了立刻生效，所以审计靠 hash 留痕，不靠快照） |
 | `parked_reason` | `NULL` = 没停着；见 §2 |
 | `attempt` | reaper 重试次数，上限 3 |
 | `worker_id` / `heartbeat_at` | 单实例下 worker 标识；reaper 判死用 |
-| `tools_snapshot_json` | **当前这次调用**的 tools 快照，覆盖写（resume 只关心当前这次） |
+| `tools_snapshot_json` | **最后一次声明的 tools**，覆盖写。reaper 自动 resume 时用它；**调用方主动 resume 时以请求体里的 `tools` 为准**（用新工具，不用旧快照） |
 
 ### 平台独有的表（引擎明确不做）
 
