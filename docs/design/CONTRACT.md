@@ -314,6 +314,9 @@ run 已终态则仍 `409 run_terminal`。
 主键：`runs(run_id)`、`rounds(run_id, round_no)`、`messages(run_id, round_no, msg_seq)`、
 `folds(run_id, seq)`、`notes(run_id, key)`。**顺序靠自然键**，不用全局序号。
 
+⚠ 上表只列**被平台读**的列，完整列集以引擎形状文档为准；索引里用到的其余列只有两类：
+上面这行的主键列，与下一张表里平台在 `runs` 行上加的列。
+
 ### 平台在 `runs` 行上加的列（仍是一行，不是第二套）
 
 | 列 | 用途 |
@@ -327,14 +330,17 @@ run 已终态则仍 `409 run_terminal`。
 
 ### 平台独有的表（引擎明确不做）
 
-| 表 | 一行是什么 |
+| 表 | 字段 |
 |---|---|
-| `users` | 账号 |
-| `agents` | 场景（模型 / prompt / 端点 / 凭证 / 额度 / ip_allowlist） |
-| `tool_calls` | **一次工具回调**：`run_id` / `round` / `tool_use_id` / `tool_call_id` / `state` / `result_ref` / `result_bytes` / `error_code` / `settled_at` / `recovered_at` |
-| `session_events` | **SSE 事件账本**（引擎不做事件历史）：`run_id` / `seq` / `event` / `payload_json` |
-| `idempotency_records` | API 幂等：`owner_id` / `method` / `route` / `key` / `payload_hash` / `response_json` / `expires_at` |
-| `audit_records` | 审计 |
+| `users` | `id` / `email` / `status` / `created_at` / `updated_at` |
+| `agents` | `id` / `owner_id` / `name` / `model` / `system_prompt` / `endpoint_slug` / `credential_hash` / `ip_allowlist_json` / `budget_usd` / `budget_period` / `gateway_key_ref` / `status` / `created_at` / `updated_at` |
+| `tool_calls` | `id`（即 `tool_call_id`）/ `run_id` / `round` / `tool_use_id` / `name` / `input_ref` / `state` / `result_ref` / `result_bytes` / `error_code` / `created_at` / `settled_at` / `recovered_at` |
+| `session_events` | `id` / `run_id` / `seq` / `event` / `payload_json` / `created_at` |
+| `idempotency_records` | `id` / `owner_id` / `method` / `route` / `key` / `payload_hash` / `status_code` / `response_json` / `created_at` / `expires_at` |
+| `audit_records` | `id` / `actor_id` / `owner_id` / `agent_id` / `run_id` / `round` / `tool_call_id` / `action` / `request_id` / `ip` / `bytes` / `truncated` / `duration_ms` / `outcome` / `error_code` / `created_at` |
+
+引擎五张表的列**以引擎形状为准**（`docs/design/2026-11-27-context-and-fold-shape.md`），
+本文只列被索引/被平台读的那几列，**不重新定义**。
 
 状态取值：`users` = active/disabled；`agents` = active/disabled；
 `tool_calls` = pending/completed/expired/failed/aborted_after_dispatch；
